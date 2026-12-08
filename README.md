@@ -83,8 +83,3 @@ FPS-Test/
 * Keep `--!strict` at the top of all modules and preserve the `.legacy.luau` / `.local.luau` / `.luau` naming convention.
 * Register any new `RemoteEvent` instances in `ReplicatedStorage/Shared/Remotes.luau` before referencing them in services or controllers.
 * Keep `CombatService.luau`, `EconomyService.luau`, and `MatchService.luau` authoritative over damage, ammo, credits, and round state.
-
-
-</ElicitationsGroup>
-
-```
