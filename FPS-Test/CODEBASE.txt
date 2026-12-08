@@ -1,0 +1,3400 @@
+==> FPS-Test/ReplicatedStorage/Shared/GameConfig.luau <==
+--!strict
+export type GameConfigType = {
+	-- Match Rules
+	RoundsToWin: number,
+	MaxRounds: number,
+	MinPlayersToStart: number,
+	WaitingCheckInterval: number,
+	BuyPhaseDuration: number,
+	CombatPhaseDuration: number,
+	RoundEndDuration: number,
+	MatchEndDuration: number,
+
+	-- Player Vitals & Armor
+	BaseHealth: number,
+	LightArmorMax: number,
+	HeavyArmorMax: number,
+	ArmorAbsorptionRatio: number,
+
+	-- Tactical Movement
+	BaseWalkSpeed: number,
+	ShiftWalkMultiplier: number,
+	CrouchSpeedMultiplier: number,
+	CrouchHipHeightOffset: number,
+	JumpPower: number,
+	CounterStrafeSpeedThreshold: number,
+
+	-- Economy (Credits)
+	StartingCredits: number,
+	MaxCredits: number,
+	WinReward: number,
+	LossRewardBase: number,
+	LossStreakStep: number,
+	MaxLossStreakBonus: number,
+	KillReward: number,
+	LightArmorCost: number,
+	HeavyArmorCost: number,
+
+	-- Teams
+	TeamAttackers: string,
+	TeamDefenders: string,
+	AttackerTeamColor: BrickColor,
+	DefenderTeamColor: BrickColor,
+}
+
+local GameConfig: GameConfigType = {
+	-- Match Rules
+	RoundsToWin = 7,
+	MaxRounds = 13,
+	MinPlayersToStart = 2,
+	WaitingCheckInterval = 1,
+	BuyPhaseDuration = 15,
+	CombatPhaseDuration = 100,
+	RoundEndDuration = 5,
+	MatchEndDuration = 10,
+
+	-- Player Vitals & Armor
+	BaseHealth = 100,
+	LightArmorMax = 25,
+	HeavyArmorMax = 50,
+	ArmorAbsorptionRatio = 0.65, -- 65% of incoming damage hits armor first
+
+	-- Tactical Movement
+	BaseWalkSpeed = 16,
+	ShiftWalkMultiplier = 0.56, -- ~9 studs/s silent walk
+	CrouchSpeedMultiplier = 0.45, -- ~7.2 studs/s crouch
+	CrouchHipHeightOffset = -1.35,
+	JumpPower = 42,
+	CounterStrafeSpeedThreshold = 1.2, -- <= 1.2 studs/s counts as stationary accuracy
+
+	-- Economy (Credits)
+	StartingCredits = 800,
+	MaxCredits = 9000,
+	WinReward = 3000,
+	LossRewardBase = 1900,
+	LossStreakStep = 500,
+	MaxLossStreakBonus = 1000,
+	KillReward = 200,
+	LightArmorCost = 400,
+	HeavyArmorCost = 1000,
+
+	-- Teams
+	TeamAttackers = "Attackers",
+	TeamDefenders = "Defenders",
+	AttackerTeamColor = BrickColor.new("Bright red"),
+	DefenderTeamColor = BrickColor.new("Bright bluish green"),
+}
+
+return GameConfig
+==> FPS-Test/ReplicatedStorage/Shared/Remotes.luau <==
+--!strict
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+export type RemoteMap = {
+	FireWeapon: RemoteEvent,
+	ReloadWeapon: RemoteEvent,
+	SwitchSlot: RemoteEvent,
+	BuyWeapon: RemoteEvent,
+	DropWeapon: RemoteEvent,
+	StateSync: RemoteEvent,
+	RoundStateChanged: RemoteEvent,
+	HitConfirmed: RemoteEvent,
+	ReplicateShot: RemoteEvent,
+	KillFeed: RemoteEvent,
+}
+
+local REMOTE_NAMES: { string } = {
+	"FireWeapon",
+	"ReloadWeapon",
+	"SwitchSlot",
+	"BuyWeapon",
+	"DropWeapon",
+	"StateSync",
+	"RoundStateChanged",
+	"HitConfirmed",
+	"ReplicateShot",
+	"KillFeed",
+}
+
+local remotesFolder: Folder
+
+if RunService:IsServer() then
+	local existing = ReplicatedStorage:FindFirstChild("Remotes")
+	if existing and existing:IsA("Folder") then
+		remotesFolder = existing
+	else
+		local folder = Instance.new("Folder")
+		folder.Name = "Remotes"
+		folder.Parent = ReplicatedStorage
+		remotesFolder = folder
+	end
+
+	for _, remoteName in ipairs(REMOTE_NAMES) do
+		if not remotesFolder:FindFirstChild(remoteName) then
+			local event = Instance.new("RemoteEvent")
+			event.Name = remoteName
+			event.Parent = remotesFolder
+		end
+	end
+else
+	remotesFolder = ReplicatedStorage:WaitForChild("Remotes") :: Folder
+end
+
+local remotes: { [string]: RemoteEvent } = {}
+for _, remoteName in ipairs(REMOTE_NAMES) do
+	local inst = remotesFolder:WaitForChild(remoteName)
+	remotes[remoteName] = inst :: RemoteEvent
+end
+
+return (remotes :: any) :: RemoteMap
+==> FPS-Test/ReplicatedStorage/Shared/SpreadMath.luau <==
+--!strict
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+
+type WeaponStats = WeaponConfig.WeaponStats
+
+local SpreadMath = {}
+
+local defaultRng = Random.new()
+
+function SpreadMath.CalculateSpreadDegrees(
+	stats: WeaponStats,
+	horizontalSpeed: number,
+	isGrounded: boolean,
+	isCrouching: boolean,
+	recoilShotIndex: number
+): number
+	if stats.Category == "Melee" then
+		return 0
+	end
+
+	local spread = stats.BaseSpread
+	if isCrouching and isGrounded then
+		spread *= stats.CrouchSpreadMult
+	end
+
+	-- Movement inaccuracy with counter-strafe deadzone
+	local deadzone = GameConfig.CounterStrafeSpeedThreshold
+	local walkSpeed = GameConfig.BaseWalkSpeed * GameConfig.ShiftWalkMultiplier
+	local runSpeed = GameConfig.BaseWalkSpeed * stats.MoveSpeedMult
+
+	if horizontalSpeed > deadzone then
+		if horizontalSpeed <= walkSpeed then
+			local alpha = math.clamp((horizontalSpeed - deadzone) / math.max(walkSpeed - deadzone, 0.01), 0, 1)
+			spread += stats.WalkSpreadAdd * alpha
+		else
+			local alpha = math.clamp((horizontalSpeed - walkSpeed) / math.max(runSpeed - walkSpeed, 0.01), 0, 1)
+			spread += stats.WalkSpreadAdd + (stats.MoveSpreadAdd - stats.WalkSpreadAdd) * alpha
+		end
+	end
+
+	-- Airborne inaccuracy penalty
+	if not isGrounded then
+		spread += stats.JumpSpreadAdd
+	end
+
+	-- Consecutive shot spray bloom
+	if recoilShotIndex > 1 then
+		local bloomShots = math.min(recoilShotIndex - 1, 12)
+		spread += bloomShots * (stats.BaseSpread * 0.7)
+	end
+
+	return spread
+end
+
+function SpreadMath.ApplySpreadToDirection(direction: Vector3, spreadDegrees: number, rng: Random?): Vector3
+	local unitDir = direction.Unit
+	if spreadDegrees <= 0.0001 then
+		return unitDir
+	end
+
+	local generator = rng or defaultRng
+	local maxAngleRad = math.rad(spreadDegrees)
+
+	-- Uniform angular distribution inside cone
+	local theta = generator:NextNumber(0, math.pi * 2)
+	local radius = math.sqrt(generator:NextNumber(0, 1)) * maxAngleRad
+
+	local worldUp = if math.abs(unitDir.Y) > 0.99 then Vector3.xAxis else Vector3.yAxis
+	local right = unitDir:Cross(worldUp).Unit
+	local up = right:Cross(unitDir).Unit
+
+	local offset = (right * math.cos(theta) + up * math.sin(theta)) * math.tan(radius)
+	return (unitDir + offset).Unit
+end
+
+function SpreadMath.SpreadToCrosshairPixels(spreadDegrees: number, fovDegrees: number, viewportHeight: number): number
+	local halfFovRad = math.rad(math.max(fovDegrees, 1) * 0.5)
+	local spreadRad = math.rad(math.max(spreadDegrees, 0))
+	local pixels = (math.tan(spreadRad) / math.tan(halfFovRad)) * (viewportHeight * 0.5)
+	return math.clamp(pixels + 4, 4, 180)
+end
+
+return SpreadMath
+==> FPS-Test/ReplicatedStorage/Shared/WeaponConfig.luau <==
+--!strict
+export type WeaponCategory = "Rifle" | "Pistol" | "Melee"
+
+export type WeaponStats = {
+	Id: string,
+	DisplayName: string,
+	Slot: number, -- 1 = Primary, 2 = Secondary, 3 = Melee
+	Category: WeaponCategory,
+	Cost: number,
+	Automatic: boolean,
+	FireRate: number, -- rounds per minute
+	Damage: number,
+	HeadshotMultiplier: number,
+	LegMultiplier: number,
+	Range: number,
+	MagSize: number,
+	ReserveAmmo: number,
+	ReloadTime: number,
+	EquipTime: number,
+	MoveSpeedMult: number,
+	BaseSpread: number, -- stationary first-shot half-angle in degrees
+	WalkSpreadAdd: number, -- added degrees when shift-walking
+	MoveSpreadAdd: number, -- added degrees at full run speed
+	JumpSpreadAdd: number, -- added degrees while airborne
+	CrouchSpreadMult: number, -- multiplier on BaseSpread when crouched
+	RecoilResetTime: number, -- seconds without firing before spray resets
+	RecoilPattern: { Vector2 }, -- X = yaw deg, Y = pitch deg per shot
+}
+
+local WeaponConfig = {}
+
+WeaponConfig.DefaultLoadout = {
+	[2] = "Ghost",
+	[3] = "TacticalKnife",
+} :: { [number]: string }
+
+WeaponConfig.Weapons = {
+	Vandal = {
+		Id = "Vandal",
+		DisplayName = "Vandal",
+		Slot = 1,
+		Category = "Rifle",
+		Cost = 2900,
+		Automatic = true,
+		FireRate = 585,
+		Damage = 40,
+		HeadshotMultiplier = 4.0, -- 160 dmg 1-tap at any range
+		LegMultiplier = 0.85,
+		Range = 500,
+		MagSize = 25,
+		ReserveAmmo = 75,
+		ReloadTime = 2.25,
+		EquipTime = 0.75,
+		MoveSpeedMult = 0.88,
+		BaseSpread = 0.14,
+		WalkSpreadAdd = 1.15,
+		MoveSpreadAdd = 4.8,
+		JumpSpreadAdd = 8.0,
+		CrouchSpreadMult = 0.75,
+		RecoilResetTime = 0.38,
+		RecoilPattern = {
+			Vector2.new(0.0, 1.35),
+			Vector2.new(0.1, 1.65),
+			Vector2.new(-0.15, 1.95),
+			Vector2.new(0.25, 2.15),
+			Vector2.new(-0.45, 1.85),
+			Vector2.new(-0.85, 1.30),
+			Vector2.new(-1.10, 0.85),
+			Vector2.new(-0.60, 0.55),
+			Vector2.new(0.75, 0.45),
+			Vector2.new(1.25, 0.40),
+			Vector2.new(1.35, 0.35),
+			Vector2.new(0.40, 0.30),
+			Vector2.new(-0.95, 0.30),
+			Vector2.new(-1.30, 0.25),
+			Vector2.new(0.85, 0.25),
+		},
+	},
+
+	Phantom = {
+		Id = "Phantom",
+		DisplayName = "Phantom",
+		Slot = 1,
+		Category = "Rifle",
+		Cost = 2900,
+		Automatic = true,
+		FireRate = 660,
+		Damage = 35,
+		HeadshotMultiplier = 4.0, -- 140 dmg close headshot
+		LegMultiplier = 0.85,
+		Range = 450,
+		MagSize = 30,
+		ReserveAmmo = 90,
+		ReloadTime = 2.10,
+		EquipTime = 0.70,
+		MoveSpeedMult = 0.90,
+		BaseSpread = 0.11,
+		WalkSpreadAdd = 1.00,
+		MoveSpreadAdd = 4.2,
+		JumpSpreadAdd = 7.4,
+		CrouchSpreadMult = 0.72,
+		RecoilResetTime = 0.34,
+		RecoilPattern = {
+			Vector2.new(0.0, 1.10),
+			Vector2.new(0.08, 1.35),
+			Vector2.new(-0.10, 1.55),
+			Vector2.new(0.18, 1.70),
+			Vector2.new(-0.30, 1.45),
+			Vector2.new(-0.65, 1.05),
+			Vector2.new(-0.85, 0.65),
+			Vector2.new(-0.40, 0.45),
+			Vector2.new(0.55, 0.35),
+			Vector2.new(0.95, 0.30),
+			Vector2.new(1.00, 0.25),
+			Vector2.new(0.25, 0.25),
+			Vector2.new(-0.70, 0.20),
+			Vector2.new(-0.90, 0.20),
+			Vector2.new(0.60, 0.20),
+		},
+	},
+
+	Ghost = {
+		Id = "Ghost",
+		DisplayName = "Ghost",
+		Slot = 2,
+		Category = "Pistol",
+		Cost = 500,
+		Automatic = false,
+		FireRate = 405,
+		Damage = 30,
+		HeadshotMultiplier = 3.5, -- 105 dmg 1-tap vs unarmored
+		LegMultiplier = 0.85,
+		Range = 320,
+		MagSize = 15,
+		ReserveAmmo = 45,
+		ReloadTime = 1.50,
+		EquipTime = 0.45,
+		MoveSpeedMult = 0.96,
+		BaseSpread = 0.18,
+		WalkSpreadAdd = 0.65,
+		MoveSpreadAdd = 2.4,
+		JumpSpreadAdd = 5.5,
+		CrouchSpreadMult = 0.75,
+		RecoilResetTime = 0.28,
+		RecoilPattern = {
+			Vector2.new(0.0, 1.45),
+			Vector2.new(0.12, 1.60),
+			Vector2.new(-0.14, 1.70),
+			Vector2.new(0.20, 1.75),
+			Vector2.new(-0.22, 1.65),
+		},
+	},
+
+	Sheriff = {
+		Id = "Sheriff",
+		DisplayName = "Sheriff",
+		Slot = 2,
+		Category = "Pistol",
+		Cost = 800,
+		Automatic = false,
+		FireRate = 240,
+		Damage = 55,
+		HeadshotMultiplier = 2.9, -- 159 dmg 1-tap through heavy armor
+		LegMultiplier = 0.85,
+		Range = 350,
+		MagSize = 6,
+		ReserveAmmo = 24,
+		ReloadTime = 2.25,
+		EquipTime = 0.65,
+		MoveSpeedMult = 0.92,
+		BaseSpread = 0.16,
+		WalkSpreadAdd = 0.95,
+		MoveSpreadAdd = 3.6,
+		JumpSpreadAdd = 7.0,
+		CrouchSpreadMult = 0.75,
+		RecoilResetTime = 0.45,
+		RecoilPattern = {
+			Vector2.new(0.0, 3.40),
+			Vector2.new(0.25, 3.80),
+			Vector2.new(-0.35, 4.00),
+		},
+	},
+
+	TacticalKnife = {
+		Id = "TacticalKnife",
+		DisplayName = "Tactical Knife",
+		Slot = 3,
+		Category = "Melee",
+		Cost = 0,
+		Automatic = false,
+		FireRate = 120,
+		Damage = 50,
+		HeadshotMultiplier = 1.5,
+		LegMultiplier = 1.0,
+		Range = 7,
+		MagSize = 1,
+		ReserveAmmo = 0,
+		ReloadTime = 0,
+		EquipTime = 0.35,
+		MoveSpeedMult = 1.15, -- Fastest movement speed when holding knife
+		BaseSpread = 0,
+		WalkSpreadAdd = 0,
+		MoveSpreadAdd = 0,
+		JumpSpreadAdd = 0,
+		CrouchSpreadMult = 1,
+		RecoilResetTime = 0.2,
+		RecoilPattern = {},
+	},
+} :: { [string]: WeaponStats }
+
+function WeaponConfig.Get(weaponId: string): WeaponStats?
+	return WeaponConfig.Weapons[weaponId]
+end
+
+function WeaponConfig.GetRecoilStep(stats: WeaponStats, shotIndex: number): Vector2
+	local pattern = stats.RecoilPattern
+	local count = #pattern
+	if count == 0 then
+		return Vector2.zero
+	end
+	if shotIndex <= count then
+		return pattern[shotIndex]
+	end
+	-- Oscillate horizontal spray on sustained mag dumps
+	local tail = pattern[count]
+	local sway = math.sin(shotIndex * 1.4) * 1.15
+	return Vector2.new(sway, tail.Y)
+end
+
+function WeaponConfig.GetBuyableWeapons(): { WeaponStats }
+	local list: { WeaponStats } = {}
+	for _, stats in pairs(WeaponConfig.Weapons) do
+		if stats.Cost > 0 then
+			table.insert(list, stats)
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.Slot ~= b.Slot then
+			return a.Slot < b.Slot
+		end
+		return a.Cost < b.Cost
+	end)
+	return list
+end
+
+return WeaponConfig
+==> FPS-Test/ServerScriptService/Systems/Bootstrap.legacy.luau <==
+--!strict
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local _Remotes = require(ReplicatedStorage.Shared.Remotes)
+local CombatService = require(ServerScriptService.Systems.CombatService)
+local EconomyService = require(ServerScriptService.Systems.EconomyService)
+local MatchService = require(ServerScriptService.Systems.MatchService)
+
+CombatService.Init()
+EconomyService.Init()
+
+CombatService.OnPlayerKilled(function(killer: Player)
+	EconomyService.AwardKill(killer)
+end)
+
+MatchService.Init()
+
+print("[Server] Tactical FPS Match, Economy & Combat Services initialized")
+==> FPS-Test/ServerScriptService/Systems/CombatService.luau <==
+--!strict
+local Players = game:GetService("Players")
+local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+
+type WeaponStats = WeaponConfig.WeaponStats
+type KillCallback = (killer: Player, victim: Player?, isHeadshot: boolean) -> ()
+
+export type AmmoEntry = {
+	Mag: number,
+	Reserve: number,
+}
+
+export type PlayerCombatState = {
+	Loadout: { [number]: string },
+	Ammo: { [number]: AmmoEntry },
+	EquippedSlot: number,
+	Armor: number,
+	ActionId: number,
+	EquipReadyTime: number,
+	LastFireTime: number,
+	IsReloading: boolean,
+}
+
+local CombatService = {}
+
+CombatService.CombatEnabled = true
+CombatService.AutoGrantTestPrimary = false
+
+local playerStates: { [Player]: PlayerCombatState } = {}
+local playerConnections: { [Player]: { RBXScriptConnection } } = {}
+local killListeners: { KillCallback } = {}
+
+local LEG_PARTS: { [string]: boolean } = {
+	leftupperleg = true,
+	leftlowerleg = true,
+	leftfoot = true,
+	rightupperleg = true,
+	rightlowerleg = true,
+	rightfoot = true,
+	["left leg"] = true,
+	["right leg"] = true,
+}
+
+local function getDroppedWeaponsFolder(): Folder
+	local existing = workspace:FindFirstChild("DroppedWeapons")
+	if existing and existing:IsA("Folder") then
+		return existing
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = "DroppedWeapons"
+	folder.Parent = workspace
+	return folder
+end
+
+function CombatService.ClearDroppedWeapons()
+	local folder = workspace:FindFirstChild("DroppedWeapons")
+	if folder then
+		folder:ClearAllChildren()
+	end
+end
+
+function CombatService.OnPlayerKilled(callback: KillCallback)
+	table.insert(killListeners, callback)
+end
+
+local function createAmmoForWeapon(stats: WeaponStats): AmmoEntry
+	return {
+		Mag = stats.MagSize,
+		Reserve = stats.ReserveAmmo,
+	}
+end
+
+local function serializeLoadout(loadout: { [number]: string }): { [string]: string }
+	local serialized: { [string]: string } = {}
+	for slot = 1, 3 do
+		local weaponId = loadout[slot]
+		if weaponId then
+			serialized[tostring(slot)] = weaponId
+		end
+	end
+	return serialized
+end
+
+local function syncPlayerState(player: Player)
+	local state = playerStates[player]
+	if not state then
+		return
+	end
+
+	local activeSlot = state.EquippedSlot
+	local activeWeaponId = state.Loadout[activeSlot]
+	local activeAmmo = state.Ammo[activeSlot] or { Mag = 0, Reserve = 0 }
+	local equipRemaining = math.max(0, state.EquipReadyTime - os.clock())
+
+	Remotes.StateSync:FireClient(player, {
+		Loadout = serializeLoadout(state.Loadout),
+		EquippedSlot = activeSlot,
+		WeaponId = activeWeaponId,
+		Mag = activeAmmo.Mag,
+		Reserve = activeAmmo.Reserve,
+		Armor = state.Armor,
+		IsReloading = state.IsReloading,
+		EquipRemaining = equipRemaining,
+	})
+end
+
+local function equipSlotInternal(player: Player, state: PlayerCombatState, slot: number)
+	local weaponId = state.Loadout[slot]
+	if not weaponId then
+		return
+	end
+	local stats = WeaponConfig.Get(weaponId)
+	if not stats then
+		return
+	end
+
+	state.ActionId += 1
+	state.IsReloading = false
+	state.EquippedSlot = slot
+	state.EquipReadyTime = os.clock() + stats.EquipTime
+	syncPlayerState(player)
+end
+
+local function equipBestAvailableSlot(player: Player, state: PlayerCombatState)
+	for _, candidateSlot in ipairs({ 1, 2, 3 }) do
+		if state.Loadout[candidateSlot] then
+			equipSlotInternal(player, state, candidateSlot)
+			return
+		end
+	end
+end
+
+local function spawnWorldWeaponDrop(
+	weaponId: string,
+	ammoEntry: AmmoEntry,
+	dropCFrame: CFrame,
+	dropperUserId: number?
+)
+	local stats = WeaponConfig.Get(weaponId)
+	if not stats or stats.Category == "Melee" then
+		return
+	end
+
+	local folder = getDroppedWeaponsFolder()
+	local dropModel = Instance.new("Model")
+	dropModel.Name = "Dropped_" .. stats.Id
+
+	local body = Instance.new("Part")
+	body.Name = "WeaponBody"
+	body.Size = if stats.Category == "Rifle" then Vector3.new(0.28, 0.34, 2.3) else Vector3.new(0.22, 0.28, 1.3)
+	body.Color = if stats.Category == "Rifle" then Color3.fromRGB(48, 54, 64) else Color3.fromRGB(72, 78, 90)
+	body.Material = Enum.Material.Metal
+	body.CFrame = dropCFrame * CFrame.Angles(0, 0, math.rad(90))
+	body.Anchored = false
+	body.CanCollide = true
+	body.CanQuery = false
+	body.Parent = dropModel
+
+	local trigger = Instance.new("Part")
+	trigger.Name = "PickupTrigger"
+	trigger.Size = Vector3.new(3.2, 2.4, 3.2)
+	trigger.Transparency = 1
+	trigger.CFrame = body.CFrame
+	trigger.Anchored = false
+	trigger.CanCollide = false
+	trigger.CanQuery = false
+	trigger.Massless = true
+	trigger.Parent = dropModel
+
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = body
+	weld.Part1 = trigger
+	weld.Parent = body
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.fromOffset(140, 28)
+	billboard.StudsOffset = Vector3.new(0, 1.3, 0)
+	billboard.MaxDistance = 24
+	billboard.AlwaysOnTop = false
+	billboard.Parent = body
+
+	local tag = Instance.new("TextLabel")
+	tag.Size = UDim2.fromScale(1, 1)
+	tag.BackgroundColor3 = Color3.fromRGB(16, 20, 26)
+	tag.BackgroundTransparency = 0.3
+	tag.BorderSizePixel = 0
+	tag.Font = Enum.Font.GothamBold
+	tag.TextSize = 11
+	tag.TextColor3 = Color3.fromRGB(240, 244, 250)
+	tag.Text = string.format("%s (%d/%d)", string.upper(stats.DisplayName), ammoEntry.Mag, ammoEntry.Reserve)
+	tag.Parent = billboard
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 4)
+	corner.Parent = tag
+
+	dropModel.PrimaryPart = body
+	dropModel.Parent = folder
+
+	-- Toss slightly forward
+	body.AssemblyLinearVelocity = dropCFrame.LookVector * 12 + Vector3.new(0, 5, 0)
+
+	local dropTime = os.clock()
+	local claimed = false
+
+	trigger.Touched:Connect(function(hitPart: BasePart)
+		if claimed or not dropModel.Parent then
+			return
+		end
+
+		local character = hitPart:FindFirstAncestorOfClass("Model")
+		if not character then
+			return
+		end
+
+		local player = Players:GetPlayerFromCharacter(character)
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if not player or not humanoid or humanoid.Health <= 0 then
+			return
+		end
+
+		-- Prevent dropper from instantly re-catching their own thrown weapon for 1.0s
+		if dropperUserId and player.UserId == dropperUserId and (os.clock() - dropTime) < 1.0 then
+			return
+		end
+
+		local state = playerStates[player]
+		if not state then
+			return
+		end
+
+		-- Auto-pickup only if that weapon slot is currently empty (Val / CS2 behavior)
+		if state.Loadout[stats.Slot] ~= nil then
+			return
+		end
+
+		claimed = true
+		state.Loadout[stats.Slot] = stats.Id
+		state.Ammo[stats.Slot] = {
+			Mag = ammoEntry.Mag,
+			Reserve = ammoEntry.Reserve,
+		}
+
+		-- Equip picked-up weapon if holding knife or empty slot
+		if state.EquippedSlot == 3 or not state.Loadout[state.EquippedSlot] then
+			equipSlotInternal(player, state, stats.Slot)
+		else
+			syncPlayerState(player)
+		end
+
+		dropModel:Destroy()
+	end)
+
+	Debris:AddItem(dropModel, 45)
+end
+
+function CombatService.DropSlotWeapon(player: Player, slot: number): boolean
+	if slot ~= 1 and slot ~= 2 then
+		return false
+	end
+
+	local state = playerStates[player]
+	if not state then
+		return false
+	end
+
+	local weaponId = state.Loadout[slot]
+	if not weaponId then
+		return false
+	end
+
+	local stats = WeaponConfig.Get(weaponId)
+	if not stats or stats.Category == "Melee" then
+		return false
+	end
+
+	local ammoEntry = state.Ammo[slot] or createAmmoForWeapon(stats)
+	state.Loadout[slot] = nil
+	state.Ammo[slot] = nil
+	state.ActionId += 1
+	state.IsReloading = false
+
+	local character = player.Character
+	local rootPart = if character then character:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+	if rootPart then
+		local dropCF = rootPart.CFrame * CFrame.new(0, 0.5, -2.6)
+		spawnWorldWeaponDrop(weaponId, ammoEntry, dropCF, player.UserId)
+	end
+
+	if state.EquippedSlot == slot then
+		equipBestAvailableSlot(player, state)
+	else
+		syncPlayerState(player)
+	end
+
+	return true
+end
+
+local function buildFreshState(keepSurviving: boolean, previous: PlayerCombatState?): PlayerCombatState
+	local loadout: { [number]: string } = {}
+	local ammo: { [number]: AmmoEntry } = {}
+
+	if keepSurviving and previous then
+		for slot, weaponId in pairs(previous.Loadout) do
+			local stats = WeaponConfig.Get(weaponId)
+			if stats then
+				loadout[slot] = weaponId
+				ammo[slot] = createAmmoForWeapon(stats)
+			end
+		end
+	else
+		for slot, defaultId in pairs(WeaponConfig.DefaultLoadout) do
+			local stats = WeaponConfig.Get(defaultId)
+			if stats then
+				loadout[slot] = defaultId
+				ammo[slot] = createAmmoForWeapon(stats)
+			end
+		end
+
+		if CombatService.AutoGrantTestPrimary then
+			local vandal = WeaponConfig.Get("Vandal")
+			if vandal then
+				loadout[1] = vandal.Id
+				ammo[1] = createAmmoForWeapon(vandal)
+			end
+		end
+	end
+
+	local startSlot = if loadout[1] then 1 elseif loadout[2] then 2 else 3
+	local startWeapon = if loadout[startSlot] then WeaponConfig.Get(loadout[startSlot]) else nil
+	local equipDelay = if startWeapon then startWeapon.EquipTime else 0.35
+
+	return {
+		Loadout = loadout,
+		Ammo = ammo,
+		EquippedSlot = startSlot,
+		Armor = if keepSurviving and previous then previous.Armor else 0,
+		ActionId = if previous then previous.ActionId + 1 else 1,
+		EquipReadyTime = os.clock() + equipDelay,
+		LastFireTime = 0,
+		IsReloading = false,
+	}
+end
+
+function CombatService.SetCombatEnabled(enabled: boolean)
+	CombatService.CombatEnabled = enabled
+end
+
+function CombatService.GetPlayerState(player: Player): PlayerCombatState?
+	return playerStates[player]
+end
+
+function CombatService.ResetPlayerForRound(player: Player, keepSurvivingLoadout: boolean)
+	local existing = playerStates[player]
+	local newState = buildFreshState(keepSurvivingLoadout, existing)
+	playerStates[player] = newState
+	syncPlayerState(player)
+end
+
+function CombatService.GrantWeapon(player: Player, weaponId: string): boolean
+	local state = playerStates[player]
+	local stats = WeaponConfig.Get(weaponId)
+	if not state or not stats then
+		return false
+	end
+
+	-- If player already holds a different weapon in that slot, drop the old one onto the ground
+	local existingId = state.Loadout[stats.Slot]
+	if existingId and existingId ~= stats.Id then
+		CombatService.DropSlotWeapon(player, stats.Slot)
+	end
+
+	state.Loadout[stats.Slot] = stats.Id
+	state.Ammo[stats.Slot] = createAmmoForWeapon(stats)
+	equipSlotInternal(player, state, stats.Slot)
+	return true
+end
+
+function CombatService.SetArmor(player: Player, armorAmount: number)
+	local state = playerStates[player]
+	if not state then
+		return
+	end
+	state.Armor = math.clamp(math.floor(armorAmount), 0, GameConfig.HeavyArmorMax)
+	syncPlayerState(player)
+end
+
+local function raycastPierceAccessories(
+	origin: Vector3,
+	unitDir: Vector3,
+	maxDistance: number,
+	shooterCharacter: Model
+): RaycastResult?
+	local filterList: { Instance } = { shooterCharacter }
+	local droppedFolder = workspace:FindFirstChild("DroppedWeapons")
+	if droppedFolder then
+		table.insert(filterList, droppedFolder)
+	end
+
+	local currentOrigin = origin
+	local remainingDist = maxDistance
+
+	for _ = 1, 6 do
+		local rayParams = RaycastParams.new()
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+		rayParams.FilterDescendantsInstances = filterList
+		rayParams.IgnoreWater = true
+
+		local result = workspace:Raycast(currentOrigin, unitDir * remainingDist, rayParams)
+		if not result or not result.Instance then
+			return nil
+		end
+
+		local accessory = result.Instance:FindFirstAncestorOfClass("Accessory")
+		if accessory then
+			table.insert(filterList, accessory)
+			local traveled = (result.Position - currentOrigin).Magnitude + 0.01
+			remainingDist -= traveled
+			if remainingDist <= 0.1 then
+				return nil
+			end
+			currentOrigin = result.Position + unitDir * 0.01
+			continue
+		end
+
+		return result
+	end
+
+	return nil
+end
+
+local function applyDamageToTarget(
+	victimModel: Model,
+	victimHumanoid: Humanoid,
+	hitPartName: string,
+	stats: WeaponStats
+): (boolean, boolean, Player?)
+	local normalizedName = string.lower(hitPartName)
+	local isHeadshot = normalizedName == "head"
+	local mult = 1.0
+	if isHeadshot then
+		mult = stats.HeadshotMultiplier
+	elseif LEG_PARTS[normalizedName] then
+		mult = stats.LegMultiplier
+	end
+
+	local rawDamage = stats.Damage * mult
+	local finalHpDamage = rawDamage
+
+	local victimPlayer = Players:GetPlayerFromCharacter(victimModel)
+	if victimPlayer then
+		local victimState = playerStates[victimPlayer]
+		if victimState and victimState.Armor > 0 then
+			local absorbed = math.min(victimState.Armor, rawDamage * GameConfig.ArmorAbsorptionRatio)
+			victimState.Armor = math.max(0, victimState.Armor - absorbed)
+			finalHpDamage = rawDamage - absorbed
+			syncPlayerState(victimPlayer)
+		end
+	end
+
+	local wasAlive = victimHumanoid.Health > 0
+	victimHumanoid:TakeDamage(finalHpDamage)
+	local isKill = wasAlive and victimHumanoid.Health <= 0
+
+	if isKill and victimPlayer then
+		-- Drop victim's best firearm on death
+		local victimState = playerStates[victimPlayer]
+		if victimState then
+			if victimState.Loadout[1] then
+				CombatService.DropSlotWeapon(victimPlayer, 1)
+			elseif victimState.Loadout[2] then
+				CombatService.DropSlotWeapon(victimPlayer, 2)
+			end
+		end
+	end
+
+	return isHeadshot, isKill, victimPlayer
+end
+
+local function handleFireWeapon(player: Player, origin: unknown, direction: unknown)
+	if not CombatService.CombatEnabled then
+		return
+	end
+	if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
+		return
+	end
+	if origin ~= origin or direction ~= direction or direction.Magnitude < 0.001 then
+		return
+	end
+
+	local state = playerStates[player]
+	if not state or state.IsReloading then
+		return
+	end
+
+	local now = os.clock()
+	if now < state.EquipReadyTime then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	local head = if character then character:FindFirstChild("Head") :: BasePart? else nil
+	if not character or not humanoid or humanoid.Health <= 0 or not head then
+		return
+	end
+
+	local weaponId = state.Loadout[state.EquippedSlot]
+	local stats = if weaponId then WeaponConfig.Get(weaponId) else nil
+	if not stats then
+		return
+	end
+
+	local minInterval = (60 / stats.FireRate) * 0.88
+	if (now - state.LastFireTime) < minInterval then
+		return
+	end
+
+	if (origin - head.Position).Magnitude > 9 then
+		return
+	end
+
+	local ammoEntry = state.Ammo[state.EquippedSlot]
+	if stats.Category ~= "Melee" then
+		if not ammoEntry or ammoEntry.Mag <= 0 then
+			return
+		end
+		ammoEntry.Mag -= 1
+	end
+
+	state.LastFireTime = now
+	syncPlayerState(player)
+
+	local unitDir = direction.Unit
+	local result = raycastPierceAccessories(origin, unitDir, stats.Range, character)
+	local endPos = if result then result.Position else (origin + unitDir * stats.Range)
+	local hitHeadshot = false
+
+	if result and result.Instance then
+		local hitPart = result.Instance
+		local model = hitPart:FindFirstAncestorOfClass("Model")
+		local targetHumanoid = if model then model:FindFirstChildOfClass("Humanoid") else nil
+
+		if model and targetHumanoid and targetHumanoid.Health > 0 then
+			local victimPlayer = Players:GetPlayerFromCharacter(model)
+			local isFriendly = victimPlayer ~= nil
+				and player.Team ~= nil
+				and victimPlayer.Team == player.Team
+
+			if not isFriendly then
+				local isHeadshot, isKill, hitPlayer = applyDamageToTarget(
+					model,
+					targetHumanoid,
+					hitPart.Name,
+					stats
+				)
+				hitHeadshot = isHeadshot
+
+				Remotes.HitConfirmed:FireClient(player, isHeadshot, isKill, model.Name)
+				if isKill then
+					Remotes.KillFeed:FireAllClients(player.Name, model.Name, stats.Id, isHeadshot)
+					for _, listener in ipairs(killListeners) do
+						listener(player, hitPlayer, isHeadshot)
+					end
+				end
+			end
+		end
+	end
+
+	Remotes.ReplicateShot:FireAllClients(player, origin, endPos, hitHeadshot)
+end
+
+local function handleSwitchSlot(player: Player, slot: unknown)
+	if typeof(slot) ~= "number" then
+		return
+	end
+	local intSlot = math.floor(slot)
+	if intSlot < 1 or intSlot > 3 then
+		return
+	end
+
+	local state = playerStates[player]
+	if not state or state.EquippedSlot == intSlot then
+		return
+	end
+	if not state.Loadout[intSlot] then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	equipSlotInternal(player, state, intSlot)
+end
+
+local function handleReloadWeapon(player: Player)
+	local state = playerStates[player]
+	if not state or state.IsReloading then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local slot = state.EquippedSlot
+	local weaponId = state.Loadout[slot]
+	local stats = if weaponId then WeaponConfig.Get(weaponId) else nil
+	local ammoEntry = state.Ammo[slot]
+
+	if not stats or not ammoEntry or stats.Category == "Melee" then
+		return
+	end
+	if ammoEntry.Mag >= stats.MagSize or ammoEntry.Reserve <= 0 then
+		return
+	end
+
+	state.ActionId += 1
+	local capturedActionId = state.ActionId
+	state.IsReloading = true
+	syncPlayerState(player)
+
+	task.delay(stats.ReloadTime, function()
+		local currentState = playerStates[player]
+		if not currentState or currentState.ActionId ~= capturedActionId then
+			return
+		end
+
+		local liveChar = player.Character
+		local liveHum = if liveChar then liveChar:FindFirstChildOfClass("Humanoid") else nil
+		if not liveHum or liveHum.Health <= 0 then
+			currentState.IsReloading = false
+			return
+		end
+
+		local currentAmmo = currentState.Ammo[slot]
+		if currentAmmo then
+			local needed = stats.MagSize - currentAmmo.Mag
+			local toLoad = math.min(needed, currentAmmo.Reserve)
+			currentAmmo.Mag += toLoad
+			currentAmmo.Reserve -= toLoad
+		end
+
+		currentState.IsReloading = false
+		syncPlayerState(player)
+	end)
+end
+
+local function handleDropWeapon(player: Player)
+	local state = playerStates[player]
+	if not state then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	CombatService.DropSlotWeapon(player, state.EquippedSlot)
+end
+
+local function onPlayerAdded(player: Player)
+	playerConnections[player] = {}
+	playerStates[player] = buildFreshState(false, nil)
+
+	local charConn = player.CharacterAdded:Connect(function()
+		if not playerStates[player] then
+			playerStates[player] = buildFreshState(false, nil)
+		end
+		task.defer(function()
+			syncPlayerState(player)
+		end)
+	end)
+
+	table.insert(playerConnections[player], charConn)
+end
+
+local function onPlayerRemoving(player: Player)
+	local conns = playerConnections[player]
+	if conns then
+		for _, conn in ipairs(conns) do
+			conn:Disconnect()
+		end
+		playerConnections[player] = nil
+	end
+	playerStates[player] = nil
+end
+
+function CombatService.Init()
+	getDroppedWeaponsFolder()
+
+	Remotes.FireWeapon.OnServerEvent:Connect(handleFireWeapon)
+	Remotes.SwitchSlot.OnServerEvent:Connect(handleSwitchSlot)
+	Remotes.ReloadWeapon.OnServerEvent:Connect(handleReloadWeapon)
+	Remotes.DropWeapon.OnServerEvent:Connect(handleDropWeapon)
+
+	Players.PlayerAdded:Connect(onPlayerAdded)
+	Players.PlayerRemoving:Connect(onPlayerRemoving)
+
+	for _, existingPlayer in ipairs(Players:GetPlayers()) do
+		onPlayerAdded(existingPlayer)
+	end
+end
+
+return CombatService
+==> FPS-Test/ServerScriptService/Systems/EconomyService.luau <==
+--!strict
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+local CombatService = require(ServerScriptService.Systems.CombatService)
+
+local EconomyService = {}
+
+local playerCredits: { [Player]: number } = {}
+local lossStreaks: { [string]: number } = {
+	[GameConfig.TeamAttackers] = 0,
+	[GameConfig.TeamDefenders] = 0,
+}
+local buyPhaseActive = true
+
+function EconomyService.SetBuyPhaseActive(active: boolean)
+	buyPhaseActive = active
+end
+
+function EconomyService.GetCredits(player: Player): number
+	return playerCredits[player] or 0
+end
+
+function EconomyService.SyncCredits(player: Player)
+	Remotes.StateSync:FireClient(player, {
+		Credits = EconomyService.GetCredits(player),
+	})
+end
+
+function EconomyService.SetCredits(player: Player, amount: number)
+	local clamped = math.clamp(math.floor(amount), 0, GameConfig.MaxCredits)
+	playerCredits[player] = clamped
+	EconomyService.SyncCredits(player)
+end
+
+function EconomyService.AddCredits(player: Player, delta: number)
+	EconomyService.SetCredits(player, EconomyService.GetCredits(player) + delta)
+end
+
+function EconomyService.ResetMatch()
+	lossStreaks[GameConfig.TeamAttackers] = 0
+	lossStreaks[GameConfig.TeamDefenders] = 0
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		EconomyService.SetCredits(player, GameConfig.StartingCredits)
+	end
+end
+
+function EconomyService.AwardKill(killer: Player)
+	EconomyService.AddCredits(killer, GameConfig.KillReward)
+end
+
+function EconomyService.AwardRoundEnd(winningTeamName: string, losingTeamName: string)
+	lossStreaks[winningTeamName] = 0
+	local currentLossStreak = (lossStreaks[losingTeamName] or 0) + 1
+	lossStreaks[losingTeamName] = currentLossStreak
+
+	local streakBonus = math.min((currentLossStreak - 1) * GameConfig.LossStreakStep, GameConfig.MaxLossStreakBonus)
+	local loserPayout = GameConfig.LossRewardBase + streakBonus
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		local team = player.Team
+		if team then
+			if team.Name == winningTeamName then
+				EconomyService.AddCredits(player, GameConfig.WinReward)
+			elseif team.Name == losingTeamName then
+				EconomyService.AddCredits(player, loserPayout)
+			end
+		end
+	end
+end
+
+local function handleBuyWeapon(player: Player, itemId: unknown)
+	if typeof(itemId) ~= "string" then
+		return
+	end
+	if not buyPhaseActive then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local state = CombatService.GetPlayerState(player)
+	if not state then
+		return
+	end
+
+	local credits = EconomyService.GetCredits(player)
+
+	-- Armor purchases
+	if itemId == "LightArmor" then
+		if state.Armor >= GameConfig.LightArmorMax then
+			return
+		end
+		if credits < GameConfig.LightArmorCost then
+			return
+		end
+		EconomyService.SetCredits(player, credits - GameConfig.LightArmorCost)
+		CombatService.SetArmor(player, GameConfig.LightArmorMax)
+		return
+	elseif itemId == "HeavyArmor" then
+		if state.Armor >= GameConfig.HeavyArmorMax then
+			return
+		end
+		local effectiveCost = if state.Armor == GameConfig.LightArmorMax
+			then (GameConfig.HeavyArmorCost - GameConfig.LightArmorCost)
+			else GameConfig.HeavyArmorCost
+		if credits < effectiveCost then
+			return
+		end
+		EconomyService.SetCredits(player, credits - effectiveCost)
+		CombatService.SetArmor(player, GameConfig.HeavyArmorMax)
+		return
+	end
+
+	-- Weapon purchases: block duplicate buy if player has not dropped the current weapon in that slot
+	local stats = WeaponConfig.Get(itemId)
+	if not stats or stats.Cost <= 0 then
+		return
+	end
+	if state.Loadout[stats.Slot] == stats.Id then
+		return
+	end
+	if credits < stats.Cost then
+		return
+	end
+
+	local granted = CombatService.GrantWeapon(player, stats.Id)
+	if granted then
+		EconomyService.SetCredits(player, credits - stats.Cost)
+	end
+end
+
+local function onPlayerAdded(player: Player)
+	playerCredits[player] = GameConfig.MaxCredits
+	task.defer(function()
+		EconomyService.SyncCredits(player)
+	end)
+end
+
+local function onPlayerRemoving(player: Player)
+	playerCredits[player] = nil
+end
+
+function EconomyService.Init()
+	Remotes.BuyWeapon.OnServerEvent:Connect(handleBuyWeapon)
+	Players.PlayerAdded:Connect(onPlayerAdded)
+	Players.PlayerRemoving:Connect(onPlayerRemoving)
+
+	for _, existingPlayer in ipairs(Players:GetPlayers()) do
+		onPlayerAdded(existingPlayer)
+	end
+end
+
+return EconomyService
+==> FPS-Test/ServerScriptService/Systems/MatchService.luau <==
+--!strict
+local Players = game:GetService("Players")
+local Teams = game:GetService("Teams")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local CombatService = require(ServerScriptService.Systems.CombatService)
+local EconomyService = require(ServerScriptService.Systems.EconomyService)
+
+export type MatchPhase = "Waiting" | "BuyPhase" | "Combat" | "RoundEnd" | "MatchEnd"
+
+local MatchService = {}
+
+local attackersTeam: Team
+local defendersTeam: Team
+
+local currentPhase: MatchPhase = "Waiting"
+local timeRemaining = 0
+local roundNumber = 0
+local scores = {
+	Attackers = 0,
+	Defenders = 0,
+}
+
+local function ensureTeams()
+	local existingAtk = Teams:FindFirstChild(GameConfig.TeamAttackers)
+	if existingAtk and existingAtk:IsA("Team") then
+		attackersTeam = existingAtk
+	else
+		local atk = Instance.new("Team")
+		atk.Name = GameConfig.TeamAttackers
+		atk.TeamColor = GameConfig.AttackerTeamColor
+		atk.AutoAssignable = false
+		atk.Parent = Teams
+		attackersTeam = atk
+	end
+
+	local existingDef = Teams:FindFirstChild(GameConfig.TeamDefenders)
+	if existingDef and existingDef:IsA("Team") then
+		defendersTeam = existingDef
+	else
+		local def = Instance.new("Team")
+		def.Name = GameConfig.TeamDefenders
+		def.TeamColor = GameConfig.DefenderTeamColor
+		def.AutoAssignable = false
+		def.Parent = Teams
+		defendersTeam = def
+	end
+end
+
+local function ensureDefaultSpawns()
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("SpawnLocation") and not desc.Neutral then
+			return
+		end
+	end
+
+	local existingFolder = workspace:FindFirstChild("DefaultTacticalSpawns")
+	if existingFolder then
+		return
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "DefaultTacticalSpawns"
+	folder.Parent = workspace
+
+	for i = 1, 5 do
+		local offsetZ = (i - 3) * 8
+
+		local atkSpawn = Instance.new("SpawnLocation")
+		atkSpawn.Name = "AttackerSpawn_" .. tostring(i)
+		atkSpawn.Size = Vector3.new(6, 1, 6)
+		atkSpawn.Position = Vector3.new(-65, 1, offsetZ)
+		atkSpawn.Anchored = true
+		atkSpawn.Neutral = false
+		atkSpawn.TeamColor = GameConfig.AttackerTeamColor
+		atkSpawn.BrickColor = GameConfig.AttackerTeamColor
+		atkSpawn.Material = Enum.Material.SmoothPlastic
+		atkSpawn.Duration = 0
+		atkSpawn.Parent = folder
+
+		local defSpawn = Instance.new("SpawnLocation")
+		defSpawn.Name = "DefenderSpawn_" .. tostring(i)
+		defSpawn.Size = Vector3.new(6, 1, 6)
+		defSpawn.Position = Vector3.new(65, 1, offsetZ)
+		defSpawn.Anchored = true
+		defSpawn.Neutral = false
+		defSpawn.TeamColor = GameConfig.DefenderTeamColor
+		defSpawn.BrickColor = GameConfig.DefenderTeamColor
+		defSpawn.Material = Enum.Material.SmoothPlastic
+		defSpawn.Duration = 0
+		defSpawn.Parent = folder
+	end
+end
+
+local function assignBalancedTeam(player: Player)
+	local atkCount = #attackersTeam:GetPlayers()
+	local defCount = #defendersTeam:GetPlayers()
+	if atkCount <= defCount then
+		player.Team = attackersTeam
+	else
+		player.Team = defendersTeam
+	end
+end
+
+local function broadcastRoundState(bannerText: string?)
+	Remotes.RoundStateChanged:FireAllClients(currentPhase, timeRemaining, {
+		Attackers = scores.Attackers,
+		Defenders = scores.Defenders,
+		Round = roundNumber,
+		Banner = bannerText or "",
+	})
+end
+
+local function isPlayerAlive(player: Player): boolean
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	return character ~= nil and humanoid ~= nil and humanoid.Health > 0
+end
+
+local function countAliveOnTeam(team: Team): number
+	local alive = 0
+	for _, player in ipairs(team:GetPlayers()) do
+		if isPlayerAlive(player) then
+			alive += 1
+		end
+	end
+	return alive
+end
+
+local function respawnAllPlayers(freshReset: boolean)
+	CombatService.ClearDroppedWeapons()
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if not player.Team then
+			assignBalancedTeam(player)
+		end
+
+		local survivedPrevious = (not freshReset) and isPlayerAlive(player)
+		CombatService.ResetPlayerForRound(player, survivedPrevious)
+		player:LoadCharacter()
+		EconomyService.SyncCredits(player)
+	end
+end
+
+local function runCountdown(seconds: number, earlyBreakCheck: (() -> boolean)?)
+	timeRemaining = seconds
+	while timeRemaining > 0 do
+		broadcastRoundState()
+		task.wait(1)
+		timeRemaining -= 1
+		if earlyBreakCheck and earlyBreakCheck() then
+			break
+		end
+	end
+end
+
+local function bindPlayerWarmupRespawn(player: Player)
+	player.CharacterAdded:Connect(function(character: Model)
+		local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+		humanoid.Died:Connect(function()
+			if currentPhase == "Waiting" then
+				task.delay(2, function()
+					if player.Parent and currentPhase == "Waiting" then
+						CombatService.ResetPlayerForRound(player, false)
+						player:LoadCharacter()
+					end
+				end)
+			end
+		end)
+	end)
+end
+
+local function runMatchLoop()
+	while true do
+		if #Players:GetPlayers() < GameConfig.MinPlayersToStart then
+			currentPhase = "Waiting"
+			timeRemaining = 0
+			roundNumber = 0
+			scores.Attackers = 0
+			scores.Defenders = 0
+			CombatService.SetCombatEnabled(true)
+			EconomyService.SetBuyPhaseActive(true)
+			broadcastRoundState("WARMUP - [B] SHOP  |  [G] DROP WEAPON")
+			task.wait(GameConfig.WaitingCheckInterval)
+			continue
+		end
+
+		roundNumber = 0
+		scores.Attackers = 0
+		scores.Defenders = 0
+		EconomyService.ResetMatch()
+
+		while scores.Attackers < GameConfig.RoundsToWin
+			and scores.Defenders < GameConfig.RoundsToWin
+			and #Players:GetPlayers() >= GameConfig.MinPlayersToStart
+		do
+			roundNumber += 1
+			local isFirstRound = roundNumber == 1
+
+			currentPhase = "BuyPhase"
+			CombatService.SetCombatEnabled(false)
+			EconomyService.SetBuyPhaseActive(true)
+			respawnAllPlayers(isFirstRound)
+			broadcastRoundState("BUY PHASE - [B] SHOP  |  [G] DROP WEAPON")
+			runCountdown(GameConfig.BuyPhaseDuration, nil)
+
+			if #Players:GetPlayers() < GameConfig.MinPlayersToStart then
+				break
+			end
+
+			currentPhase = "Combat"
+			CombatService.SetCombatEnabled(true)
+			EconomyService.SetBuyPhaseActive(false)
+			broadcastRoundState("COMBAT")
+
+			local roundWinner: string? = nil
+			runCountdown(GameConfig.CombatPhaseDuration, function()
+				local atkAlive = countAliveOnTeam(attackersTeam)
+				local defAlive = countAliveOnTeam(defendersTeam)
+
+				if atkAlive == 0 and defAlive > 0 then
+					roundWinner = GameConfig.TeamDefenders
+					return true
+				elseif defAlive == 0 and atkAlive > 0 then
+					roundWinner = GameConfig.TeamAttackers
+					return true
+				elseif atkAlive == 0 and defAlive == 0 then
+					roundWinner = GameConfig.TeamDefenders
+					return true
+				end
+				return false
+			end)
+
+			local winner = roundWinner or GameConfig.TeamDefenders
+			local loser = if winner == GameConfig.TeamAttackers then GameConfig.TeamDefenders else GameConfig.TeamAttackers
+
+			if winner == GameConfig.TeamAttackers then
+				scores.Attackers += 1
+			else
+				scores.Defenders += 1
+			end
+
+			currentPhase = "RoundEnd"
+			CombatService.SetCombatEnabled(false)
+			EconomyService.SetBuyPhaseActive(false)
+			EconomyService.AwardRoundEnd(winner, loser)
+			broadcastRoundState(string.upper(winner) .. " WIN THE ROUND")
+			runCountdown(GameConfig.RoundEndDuration, nil)
+		end
+
+		if scores.Attackers >= GameConfig.RoundsToWin or scores.Defenders >= GameConfig.RoundsToWin then
+			currentPhase = "MatchEnd"
+			CombatService.SetCombatEnabled(false)
+			EconomyService.SetBuyPhaseActive(false)
+			local champion = if scores.Attackers >= GameConfig.RoundsToWin then "ATTACKERS" else "DEFENDERS"
+			broadcastRoundState(champion .. " WIN THE MATCH!")
+			runCountdown(GameConfig.MatchEndDuration, nil)
+		end
+	end
+end
+
+function MatchService.Init()
+	Players.CharacterAutoLoads = false
+	ensureTeams()
+	ensureDefaultSpawns()
+
+	Players.PlayerAdded:Connect(function(player: Player)
+		bindPlayerWarmupRespawn(player)
+		assignBalancedTeam(player)
+		CombatService.ResetPlayerForRound(player, false)
+		player:LoadCharacter()
+		task.defer(function()
+			EconomyService.SetCredits(player, GameConfig.MaxCredits)
+			broadcastRoundState()
+		end)
+	end)
+
+	for _, existing in ipairs(Players:GetPlayers()) do
+		bindPlayerWarmupRespawn(existing)
+		assignBalancedTeam(existing)
+		CombatService.ResetPlayerForRound(existing, false)
+		existing:LoadCharacter()
+	end
+
+	task.spawn(runMatchLoop)
+end
+
+return MatchService
+==> FPS-Test/StarterPlayerScripts/Controllers/CameraController.luau <==
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+local MovementController = require(script.Parent.MovementController)
+
+type WeaponStats = WeaponConfig.WeaponStats
+
+local CameraController = {}
+
+local localPlayer = Players.LocalPlayer
+
+local BASE_FOV = 75
+local ADS_FOV = 58
+local KNIFE_FOV_BONUS = 3
+
+local isADS = false
+local canADS = false
+local currentFOV = BASE_FOV
+
+-- Recoil state (radians)
+local targetRecoil = Vector2.zero -- X = yaw, Y = pitch
+local appliedRecoil = Vector2.zero
+local unrecoveredPitch = 0.0
+local lastKickTime = 0.0
+
+local connections: { RBXScriptConnection } = {}
+
+function CameraController.IsADS(): boolean
+	return isADS and canADS
+end
+
+function CameraController.SetCanADS(allowed: boolean)
+	canADS = allowed
+	if not allowed then
+		isADS = false
+	end
+end
+
+function CameraController.ApplyRecoilKick(stats: WeaponStats, shotIndex: number)
+	local step = WeaponConfig.GetRecoilStep(stats, shotIndex)
+	local pitchRad = math.rad(step.Y)
+	local yawRad = math.rad(-step.X)
+
+	targetRecoil += Vector2.new(yawRad, pitchRad)
+	lastKickTime = os.clock()
+end
+
+function CameraController.ResetRecoil()
+	targetRecoil = Vector2.zero
+	appliedRecoil = Vector2.zero
+	unrecoveredPitch = 0.0
+end
+
+local function onInputBegan(input: InputObject, gameProcessed: boolean)
+	if gameProcessed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		if canADS then
+			isADS = true
+		end
+	end
+end
+
+local function onInputEnded(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		isADS = false
+	end
+end
+
+local function onRenderStep(dt: number)
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local character = localPlayer.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not character or not humanoid or humanoid.Health <= 0 then
+		isADS = false
+		CameraController.ResetRecoil()
+		return
+	end
+
+	-- Smoothly apply queued recoil kick
+	local kickAlpha = math.clamp(dt * 32, 0, 1)
+	local nextApplied = appliedRecoil:Lerp(targetRecoil, kickAlpha)
+	local deltaKick = nextApplied - appliedRecoil
+	appliedRecoil = nextApplied
+
+	if deltaKick.Magnitude > 0.00001 then
+		camera.CFrame = camera.CFrame * CFrame.Angles(deltaKick.Y, deltaKick.X, 0)
+		unrecoveredPitch += math.max(0, deltaKick.Y)
+	end
+
+	-- Track manual downward mouse compensation so recovery never snaps camera into the floor
+	local mouseDelta = UserInputService:GetMouseDelta()
+	if mouseDelta.Y > 0 and unrecoveredPitch > 0 then
+		local estimatedPullDown = math.rad(mouseDelta.Y * 0.14)
+		unrecoveredPitch = math.max(0, unrecoveredPitch - estimatedPullDown)
+	end
+
+	-- Recover uncompensated vertical recoil once burst/spray pauses
+	if (os.clock() - lastKickTime) > 0.13 and unrecoveredPitch > 0 then
+		local recoverRate = math.rad(14) * dt
+		local recoverStep = math.min(unrecoveredPitch, recoverRate + unrecoveredPitch * math.clamp(dt * 8, 0, 1))
+		unrecoveredPitch -= recoverStep
+		camera.CFrame = camera.CFrame * CFrame.Angles(-recoverStep, 0, 0)
+	end
+
+	-- Subtle camera roll tilt when strafing + smooth ADS FOV transition
+	local targetFOV = BASE_FOV
+	if CameraController.IsADS() then
+		targetFOV = ADS_FOV
+	elseif MovementController.GetHorizontalSpeed() > 17 then
+		targetFOV = BASE_FOV + KNIFE_FOV_BONUS
+	end
+
+	currentFOV += (targetFOV - currentFOV) * math.clamp(dt * 14, 0, 1)
+	camera.FieldOfView = currentFOV
+end
+
+function CameraController.Init()
+	localPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+	UserInputService.MouseIconEnabled = false
+
+	table.insert(connections, UserInputService.InputBegan:Connect(onInputBegan))
+	table.insert(connections, UserInputService.InputEnded:Connect(onInputEnded))
+	table.insert(connections, localPlayer.CharacterAdded:Connect(function()
+		isADS = false
+		CameraController.ResetRecoil()
+	end))
+
+	RunService:BindToRenderStep("TacticalCamera", Enum.RenderPriority.Camera.Value + 1, onRenderStep)
+end
+
+return CameraController
+==> FPS-Test/StarterPlayerScripts/Controllers/ClientBootstrap.local.luau <==
+--!strict
+local Players = game:GetService("Players")
+
+local localPlayer = Players.LocalPlayer
+localPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+
+local MovementController = require(script.Parent.MovementController)
+local CameraController = require(script.Parent.CameraController)
+local ViewmodelController = require(script.Parent.ViewmodelController)
+local WeaponController = require(script.Parent.WeaponController)
+local HUDController = require(script.Parent.HUDController)
+
+MovementController.Init()
+CameraController.Init()
+ViewmodelController.Init()
+WeaponController.Init()
+HUDController.Init()
+
+print("[Client] Tactical FPS Full Stack Initialized")
+==> FPS-Test/StarterPlayerScripts/Controllers/HUDController.luau <==
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+local SpreadMath = require(ReplicatedStorage.Shared.SpreadMath)
+local WeaponController = require(script.Parent.WeaponController)
+
+type BuyButtonEntry = {
+	Button: TextButton,
+	CostLabel: TextLabel,
+	ItemId: string,
+	BaseCost: number,
+}
+
+local HUDController = {}
+
+local localPlayer = Players.LocalPlayer
+
+-- UI Element references
+local screenGui: ScreenGui
+local crosshairTop: Frame
+local crosshairBottom: Frame
+local crosshairLeft: Frame
+local crosshairRight: Frame
+local hitMarkerContainer: Frame
+local hitMarkerLines: { Frame } = {}
+
+local atkScoreLabel: TextLabel
+local defScoreLabel: TextLabel
+local timerLabel: TextLabel
+local phaseBannerLabel: TextLabel
+
+local hpLabel: TextLabel
+local hpBarFill: Frame
+local armorLabel: TextLabel
+
+local weaponNameLabel: TextLabel
+local ammoLabel: TextLabel
+local slotLabels: { [number]: TextLabel } = {}
+
+local killFeedContainer: Frame
+local buyMenuFrame: Frame
+local buyCreditsLabel: TextLabel
+local buyButtons: { BuyButtonEntry } = {}
+
+-- State tracking
+local hitMarkerAlpha = 0.0
+local buyMenuOpen = false
+local canOpenBuyMenu = true
+local currentCredits = 0
+local currentArmor = 0
+local currentEquippedSlot = 2
+local currentLoadout: { [number]: string } = {}
+local healthConn: RBXScriptConnection? = nil
+
+local function makeCorner(parent: GuiObject, radius: number)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, radius)
+	corner.Parent = parent
+end
+
+local function makeStroke(parent: GuiObject, color: Color3, thickness: number, transparency: number?)
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color
+	stroke.Thickness = thickness
+	stroke.Transparency = transparency or 0
+	stroke.Parent = parent
+end
+
+local function refreshBuyMenuButtons()
+	for _, entry in ipairs(buyButtons) do
+		local itemId = entry.ItemId
+		local isOwned = false
+		local isReplace = false
+		local effectiveCost = entry.BaseCost
+
+		if itemId == "LightArmor" then
+			isOwned = currentArmor >= GameConfig.LightArmorMax
+		elseif itemId == "HeavyArmor" then
+			isOwned = currentArmor >= GameConfig.HeavyArmorMax
+			if currentArmor == GameConfig.LightArmorMax then
+				effectiveCost = GameConfig.HeavyArmorCost - GameConfig.LightArmorCost
+			end
+		else
+			local stats = WeaponConfig.Get(itemId)
+			if stats then
+				local existingInSlot = currentLoadout[stats.Slot]
+				if existingInSlot == stats.Id then
+					isOwned = true
+				elseif existingInSlot ~= nil then
+					isReplace = true
+				end
+			end
+		end
+
+		if isOwned then
+			entry.CostLabel.Text = "EQUIPPED"
+			entry.CostLabel.TextColor3 = Color3.fromRGB(150, 165, 185)
+			entry.Button.BackgroundColor3 = Color3.fromRGB(26, 30, 38)
+		elseif currentCredits < effectiveCost then
+			entry.CostLabel.Text = string.format("$%d", effectiveCost)
+			entry.CostLabel.TextColor3 = Color3.fromRGB(235, 95, 95)
+			entry.Button.BackgroundColor3 = Color3.fromRGB(34, 40, 50)
+		elseif isReplace then
+			entry.CostLabel.Text = string.format("REPLACE $%d", effectiveCost)
+			entry.CostLabel.TextColor3 = Color3.fromRGB(255, 210, 110)
+			entry.Button.BackgroundColor3 = Color3.fromRGB(34, 40, 50)
+		else
+			entry.CostLabel.Text = string.format("$%d", effectiveCost)
+			entry.CostLabel.TextColor3 = Color3.fromRGB(115, 235, 170)
+			entry.Button.BackgroundColor3 = Color3.fromRGB(34, 40, 50)
+		end
+	end
+end
+
+local function setBuyMenuVisible(visible: boolean)
+	buyMenuOpen = visible
+	buyMenuFrame.Visible = visible
+	UserInputService.MouseIconEnabled = visible
+	if visible then
+		refreshBuyMenuButtons()
+	end
+end
+
+local function refreshSlotStrip()
+	for slot = 1, 3 do
+		local label = slotLabels[slot]
+		if not label then
+			continue
+		end
+		local wId = currentLoadout[slot]
+		local stats = if wId then WeaponConfig.Get(wId) else nil
+		local display = if stats then string.upper(stats.DisplayName) else "EMPTY"
+		label.Text = string.format("[%d] %s", slot, display)
+
+		if slot == currentEquippedSlot then
+			label.TextColor3 = Color3.fromRGB(255, 255, 255)
+			label.BackgroundTransparency = 0.35
+		else
+			label.TextColor3 = Color3.fromRGB(165, 175, 190)
+			label.BackgroundTransparency = 0.75
+		end
+	end
+end
+
+local function createBuyButton(parent: Instance, title: string, baseCost: number, itemId: string, layoutOrder: number)
+	local btn = Instance.new("TextButton")
+	btn.Name = "Buy_" .. itemId
+	btn.Size = UDim2.new(1, 0, 0, 44)
+	btn.BackgroundColor3 = Color3.fromRGB(34, 40, 50)
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = true
+	btn.Text = ""
+	btn.LayoutOrder = layoutOrder
+	btn.ZIndex = 7
+	btn.Parent = parent
+	makeCorner(btn, 6)
+	makeStroke(btn, Color3.fromRGB(70, 82, 102), 1, 0.3)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(0.55, 0, 1, 0)
+	nameLbl.Position = UDim2.new(0, 12, 0, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 14
+	nameLbl.TextColor3 = Color3.fromRGB(240, 244, 250)
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.Text = title
+	nameLbl.ZIndex = 8
+	nameLbl.Parent = btn
+
+	local costLbl = Instance.new("TextLabel")
+	costLbl.Size = UDim2.new(0.45, -12, 1, 0)
+	costLbl.Position = UDim2.new(0.55, 0, 0, 0)
+	costLbl.BackgroundTransparency = 1
+	costLbl.Font = Enum.Font.GothamMedium
+	costLbl.TextSize = 13
+	costLbl.TextColor3 = Color3.fromRGB(115, 235, 170)
+	costLbl.TextXAlignment = Enum.TextXAlignment.Right
+	costLbl.Text = string.format("$%d", baseCost)
+	costLbl.ZIndex = 8
+	costLbl.Parent = btn
+
+	table.insert(buyButtons, {
+		Button = btn,
+		CostLabel = costLbl,
+		ItemId = itemId,
+		BaseCost = baseCost,
+	})
+
+	btn.MouseButton1Click:Connect(function()
+		Remotes.BuyWeapon:FireServer(itemId)
+	end)
+end
+
+local function buildBuyColumn(parent: Instance, headerTitle: string, xScale: number): Frame
+	local col = Instance.new("Frame")
+	col.Size = UDim2.new(0.31, 0, 1, -74)
+	col.Position = UDim2.new(xScale, 0, 0, 62)
+	col.BackgroundColor3 = Color3.fromRGB(22, 26, 33)
+	col.BorderSizePixel = 0
+	col.ZIndex = 5
+	col.Parent = parent
+	makeCorner(col, 8)
+
+	local header = Instance.new("TextLabel")
+	header.Size = UDim2.new(1, -16, 0, 32)
+	header.Position = UDim2.new(0, 8, 0, 6)
+	header.BackgroundTransparency = 1
+	header.Font = Enum.Font.GothamBold
+	header.TextSize = 13
+	header.TextColor3 = Color3.fromRGB(160, 175, 195)
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	header.Text = headerTitle
+	header.ZIndex = 6
+	header.Parent = col
+
+	local listContainer = Instance.new("Frame")
+	listContainer.Size = UDim2.new(1, -16, 1, -46)
+	listContainer.Position = UDim2.new(0, 8, 0, 40)
+	listContainer.BackgroundTransparency = 1
+	listContainer.ZIndex = 6
+	listContainer.Parent = col
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 8)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = listContainer
+
+	return listContainer
+end
+
+local function buildInterface()
+	local playerGui = localPlayer:WaitForChild("PlayerGui") :: PlayerGui
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "TacticalHUD"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = playerGui
+	screenGui = gui
+
+	-- 1. Dynamic Crosshair
+	local chColor = Color3.fromRGB(80, 255, 150)
+	local function makeTick(name: string, size: UDim2): Frame
+		local tick = Instance.new("Frame")
+		tick.Name = name
+		tick.AnchorPoint = Vector2.new(0.5, 0.5)
+		tick.Size = size
+		tick.BackgroundColor3 = chColor
+		tick.BorderSizePixel = 0
+		tick.Parent = gui
+		makeStroke(tick, Color3.new(0, 0, 0), 1, 0.35)
+		return tick
+	end
+
+	local dot = makeTick("CenterDot", UDim2.fromOffset(3, 3))
+	dot.Position = UDim2.fromScale(0.5, 0.5)
+
+	crosshairTop = makeTick("TopTick", UDim2.fromOffset(2, 9))
+	crosshairBottom = makeTick("BottomTick", UDim2.fromOffset(2, 9))
+	crosshairLeft = makeTick("LeftTick", UDim2.fromOffset(9, 2))
+	crosshairRight = makeTick("RightTick", UDim2.fromOffset(9, 2))
+
+	-- 2. Hit Marker X
+	local hm = Instance.new("Frame")
+	hm.Name = "HitMarker"
+	hm.AnchorPoint = Vector2.new(0.5, 0.5)
+	hm.Position = UDim2.fromScale(0.5, 0.5)
+	hm.Size = UDim2.fromOffset(28, 28)
+	hm.BackgroundTransparency = 1
+	hm.Parent = gui
+	hitMarkerContainer = hm
+
+	local angles = { 45, -45 }
+	local offsets = {
+		Vector2.new(-7, -7),
+		Vector2.new(7, 7),
+		Vector2.new(7, -7),
+		Vector2.new(-7, 7),
+	}
+	for i = 1, 4 do
+		local line = Instance.new("Frame")
+		line.AnchorPoint = Vector2.new(0.5, 0.5)
+		line.Size = UDim2.fromOffset(8, 2)
+		line.Position = UDim2.new(0.5, offsets[i].X, 0.5, offsets[i].Y)
+		line.Rotation = if i <= 2 then angles[1] else angles[2]
+		line.BackgroundColor3 = Color3.new(1, 1, 1)
+		line.BackgroundTransparency = 1
+		line.BorderSizePixel = 0
+		line.Parent = hm
+		table.insert(hitMarkerLines, line)
+	end
+
+	-- 3. Top Match Scoreboard & Timer
+	local topBar = Instance.new("Frame")
+	topBar.Name = "TopScoreBar"
+	topBar.AnchorPoint = Vector2.new(0.5, 0)
+	topBar.Position = UDim2.new(0.5, 0, 0, 14)
+	topBar.Size = UDim2.fromOffset(270, 44)
+	topBar.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
+	topBar.BackgroundTransparency = 0.2
+	topBar.BorderSizePixel = 0
+	topBar.Parent = gui
+	makeCorner(topBar, 8)
+	makeStroke(topBar, Color3.fromRGB(65, 75, 92), 1, 0.3)
+
+	atkScoreLabel = Instance.new("TextLabel")
+	atkScoreLabel.Size = UDim2.new(0.3, 0, 1, 0)
+	atkScoreLabel.Position = UDim2.new(0, 0, 0, 0)
+	atkScoreLabel.BackgroundTransparency = 1
+	atkScoreLabel.Font = Enum.Font.GothamBlack
+	atkScoreLabel.TextSize = 22
+	atkScoreLabel.TextColor3 = Color3.fromRGB(255, 95, 95)
+	atkScoreLabel.Text = "0"
+	atkScoreLabel.Parent = topBar
+
+	timerLabel = Instance.new("TextLabel")
+	timerLabel.Size = UDim2.new(0.4, 0, 1, 0)
+	timerLabel.Position = UDim2.new(0.3, 0, 0, 0)
+	timerLabel.BackgroundTransparency = 1
+	timerLabel.Font = Enum.Font.GothamBold
+	timerLabel.TextSize = 20
+	timerLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+	timerLabel.Text = "WARMUP"
+	timerLabel.Parent = topBar
+
+	defScoreLabel = Instance.new("TextLabel")
+	defScoreLabel.Size = UDim2.new(0.3, 0, 1, 0)
+	defScoreLabel.Position = UDim2.new(0.7, 0, 0, 0)
+	defScoreLabel.BackgroundTransparency = 1
+	defScoreLabel.Font = Enum.Font.GothamBlack
+	defScoreLabel.TextSize = 22
+	defScoreLabel.TextColor3 = Color3.fromRGB(80, 220, 190)
+	defScoreLabel.Text = "0"
+	defScoreLabel.Parent = topBar
+
+	phaseBannerLabel = Instance.new("TextLabel")
+	phaseBannerLabel.AnchorPoint = Vector2.new(0.5, 0)
+	phaseBannerLabel.Position = UDim2.new(0.5, 0, 0, 64)
+	phaseBannerLabel.Size = UDim2.fromOffset(520, 26)
+	phaseBannerLabel.BackgroundTransparency = 1
+	phaseBannerLabel.Font = Enum.Font.GothamBold
+	phaseBannerLabel.TextSize = 13
+	phaseBannerLabel.TextColor3 = Color3.fromRGB(255, 220, 120)
+	phaseBannerLabel.Text = "WARMUP - [B] SHOP  |  [G] DROP WEAPON"
+	phaseBannerLabel.Parent = gui
+
+	-- 4. Bottom-Left Vitals (HP & Armor)
+	local vitalsPanel = Instance.new("Frame")
+	vitalsPanel.Name = "VitalsPanel"
+	vitalsPanel.AnchorPoint = Vector2.new(0, 1)
+	vitalsPanel.Position = UDim2.new(0, 24, 1, -24)
+	vitalsPanel.Size = UDim2.fromOffset(250, 68)
+	vitalsPanel.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
+	vitalsPanel.BackgroundTransparency = 0.25
+	vitalsPanel.BorderSizePixel = 0
+	vitalsPanel.Parent = gui
+	makeCorner(vitalsPanel, 8)
+	makeStroke(vitalsPanel, Color3.fromRGB(65, 75, 92), 1, 0.35)
+
+	hpLabel = Instance.new("TextLabel")
+	hpLabel.Size = UDim2.new(0.55, 0, 0, 36)
+	hpLabel.Position = UDim2.new(0, 14, 0, 6)
+	hpLabel.BackgroundTransparency = 1
+	hpLabel.Font = Enum.Font.GothamBlack
+	hpLabel.TextSize = 28
+	hpLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+	hpLabel.TextXAlignment = Enum.TextXAlignment.Left
+	hpLabel.Text = "100"
+	hpLabel.Parent = vitalsPanel
+
+	armorLabel = Instance.new("TextLabel")
+	armorLabel.Size = UDim2.new(0.45, -14, 0, 36)
+	armorLabel.Position = UDim2.new(0.55, 0, 0, 6)
+	armorLabel.BackgroundTransparency = 1
+	armorLabel.Font = Enum.Font.GothamBold
+	armorLabel.TextSize = 18
+	armorLabel.TextColor3 = Color3.fromRGB(115, 200, 255)
+	armorLabel.TextXAlignment = Enum.TextXAlignment.Right
+	armorLabel.Text = "SHIELD 0"
+	armorLabel.Parent = vitalsPanel
+
+	local hpBarBg = Instance.new("Frame")
+	hpBarBg.Size = UDim2.new(1, -28, 0, 8)
+	hpBarBg.Position = UDim2.new(0, 14, 1, -18)
+	hpBarBg.BackgroundColor3 = Color3.fromRGB(40, 46, 56)
+	hpBarBg.BorderSizePixel = 0
+	hpBarBg.Parent = vitalsPanel
+	makeCorner(hpBarBg, 4)
+
+	hpBarFill = Instance.new("Frame")
+	hpBarFill.Size = UDim2.fromScale(1, 1)
+	hpBarFill.BackgroundColor3 = Color3.fromRGB(90, 235, 160)
+	hpBarFill.BorderSizePixel = 0
+	hpBarFill.Parent = hpBarBg
+	makeCorner(hpBarFill, 4)
+
+	-- 5. Bottom-Right Weapon & Ammo Panel
+	local weaponPanel = Instance.new("Frame")
+	weaponPanel.Name = "WeaponPanel"
+	weaponPanel.AnchorPoint = Vector2.new(1, 1)
+	weaponPanel.Position = UDim2.new(1, -24, 1, -24)
+	weaponPanel.Size = UDim2.fromOffset(265, 118)
+	weaponPanel.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
+	weaponPanel.BackgroundTransparency = 0.25
+	weaponPanel.BorderSizePixel = 0
+	weaponPanel.Parent = gui
+	makeCorner(weaponPanel, 8)
+	makeStroke(weaponPanel, Color3.fromRGB(65, 75, 92), 1, 0.35)
+
+	weaponNameLabel = Instance.new("TextLabel")
+	weaponNameLabel.Size = UDim2.new(1, -24, 0, 22)
+	weaponNameLabel.Position = UDim2.new(0, 12, 0, 8)
+	weaponNameLabel.BackgroundTransparency = 1
+	weaponNameLabel.Font = Enum.Font.GothamBold
+	weaponNameLabel.TextSize = 14
+	weaponNameLabel.TextColor3 = Color3.fromRGB(175, 188, 208)
+	weaponNameLabel.TextXAlignment = Enum.TextXAlignment.Right
+	weaponNameLabel.Text = "GHOST"
+	weaponNameLabel.Parent = weaponPanel
+
+	ammoLabel = Instance.new("TextLabel")
+	ammoLabel.Size = UDim2.new(1, -24, 0, 34)
+	ammoLabel.Position = UDim2.new(0, 12, 0, 28)
+	ammoLabel.BackgroundTransparency = 1
+	ammoLabel.Font = Enum.Font.GothamBlack
+	ammoLabel.TextSize = 26
+	ammoLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+	ammoLabel.TextXAlignment = Enum.TextXAlignment.Right
+	ammoLabel.Text = "15 / 45"
+	ammoLabel.Parent = weaponPanel
+
+	for slot = 1, 3 do
+		local slotLbl = Instance.new("TextLabel")
+		slotLbl.Size = UDim2.new(1, -24, 0, 15)
+		slotLbl.Position = UDim2.new(0, 12, 0, 62 + (slot - 1) * 17)
+		slotLbl.BackgroundColor3 = Color3.fromRGB(45, 55, 70)
+		slotLbl.BackgroundTransparency = 0.75
+		slotLbl.BorderSizePixel = 0
+		slotLbl.Font = Enum.Font.GothamMedium
+		slotLbl.TextSize = 11
+		slotLbl.TextColor3 = Color3.fromRGB(165, 175, 190)
+		slotLbl.TextXAlignment = Enum.TextXAlignment.Right
+		slotLbl.Text = string.format("[%d] EMPTY", slot)
+		slotLbl.Parent = weaponPanel
+		slotLabels[slot] = slotLbl
+	end
+
+	-- 6. Top-Right Kill Feed
+	local kf = Instance.new("Frame")
+	kf.Name = "KillFeed"
+	kf.AnchorPoint = Vector2.new(1, 0)
+	kf.Position = UDim2.new(1, -20, 0, 18)
+	kf.Size = UDim2.fromOffset(300, 160)
+	kf.BackgroundTransparency = 1
+	kf.Parent = gui
+	killFeedContainer = kf
+
+	local kfLayout = Instance.new("UIListLayout")
+	kfLayout.Padding = UDim.new(0, 4)
+	kfLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	kfLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+	kfLayout.Parent = kf
+
+	-- 7. Buy Menu Overlay ([B] key)
+	local shop = Instance.new("Frame")
+	shop.Name = "BuyMenu"
+	shop.AnchorPoint = Vector2.new(0.5, 0.5)
+	shop.Position = UDim2.fromScale(0.5, 0.5)
+	shop.Size = UDim2.fromOffset(720, 360)
+	shop.BackgroundColor3 = Color3.fromRGB(16, 19, 25)
+	shop.BackgroundTransparency = 0.08
+	shop.BorderSizePixel = 0
+	shop.Visible = false
+	shop.ZIndex = 20
+	shop.Parent = gui
+	makeCorner(shop, 10)
+	makeStroke(shop, Color3.fromRGB(85, 100, 125), 1.5, 0.2)
+	buyMenuFrame = shop
+
+	local modalUnlock = Instance.new("TextButton")
+	modalUnlock.Name = "ModalCursorUnlock"
+	modalUnlock.Size = UDim2.fromScale(1, 1)
+	modalUnlock.BackgroundTransparency = 1
+	modalUnlock.Text = ""
+	modalUnlock.Modal = true
+	modalUnlock.Active = false
+	modalUnlock.ZIndex = 1
+	modalUnlock.Parent = shop
+
+	local shopTitle = Instance.new("TextLabel")
+	shopTitle.Size = UDim2.new(0.6, 0, 0, 44)
+	shopTitle.Position = UDim2.new(0, 20, 0, 8)
+	shopTitle.BackgroundTransparency = 1
+	shopTitle.Font = Enum.Font.GothamBlack
+	shopTitle.TextSize = 18
+	shopTitle.TextColor3 = Color3.fromRGB(245, 248, 255)
+	shopTitle.TextXAlignment = Enum.TextXAlignment.Left
+	shopTitle.Text = "ARMORY  [B CLOSE | G DROP]"
+	shopTitle.ZIndex = 6
+	shopTitle.Parent = shop
+
+	buyCreditsLabel = Instance.new("TextLabel")
+	buyCreditsLabel.Size = UDim2.new(0.4, -20, 0, 44)
+	buyCreditsLabel.Position = UDim2.new(0.6, 0, 0, 8)
+	buyCreditsLabel.BackgroundTransparency = 1
+	buyCreditsLabel.Font = Enum.Font.GothamBlack
+	buyCreditsLabel.TextSize = 18
+	buyCreditsLabel.TextColor3 = Color3.fromRGB(115, 235, 170)
+	buyCreditsLabel.TextXAlignment = Enum.TextXAlignment.Right
+	buyCreditsLabel.Text = "CREDITS: $800"
+	buyCreditsLabel.ZIndex = 6
+	buyCreditsLabel.Parent = shop
+
+	local sidearmCol = buildBuyColumn(shop, "SIDEARMS", 0.02)
+	createBuyButton(sidearmCol, "Ghost", 500, "Ghost", 1)
+	createBuyButton(sidearmCol, "Sheriff", 800, "Sheriff", 2)
+
+	local rifleCol = buildBuyColumn(shop, "RIFLES", 0.345)
+	createBuyButton(rifleCol, "Vandal", 2900, "Vandal", 1)
+	createBuyButton(rifleCol, "Phantom", 2900, "Phantom", 2)
+
+	local shieldCol = buildBuyColumn(shop, "SHIELDS", 0.67)
+	createBuyButton(shieldCol, "Light Shield (+25)", GameConfig.LightArmorCost, "LightArmor", 1)
+	createBuyButton(shieldCol, "Heavy Shield (+50)", GameConfig.HeavyArmorCost, "HeavyArmor", 2)
+end
+
+local function bindCharacterVitals(character: Model)
+	if healthConn then
+		healthConn:Disconnect()
+		healthConn = nil
+	end
+
+	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+	local function updateHP()
+		local hp = math.max(0, math.ceil(humanoid.Health))
+		local maxHp = math.max(1, humanoid.MaxHealth)
+		local ratio = math.clamp(hp / maxHp, 0, 1)
+
+		hpLabel.Text = tostring(hp)
+		hpBarFill.Size = UDim2.fromScale(ratio, 1)
+		if hp <= 25 then
+			hpBarFill.BackgroundColor3 = Color3.fromRGB(255, 75, 75)
+			hpLabel.TextColor3 = Color3.fromRGB(255, 95, 95)
+		else
+			hpBarFill.BackgroundColor3 = Color3.fromRGB(90, 235, 160)
+			hpLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+		end
+	end
+
+	updateHP()
+	healthConn = humanoid.HealthChanged:Connect(updateHP)
+end
+
+local function addKillFeedEntry(killerName: string, victimName: string, weaponId: string, isHeadshot: boolean)
+	local row = Instance.new("TextLabel")
+	row.Size = UDim2.fromOffset(290, 24)
+	row.BackgroundColor3 = Color3.fromRGB(18, 22, 28)
+	row.BackgroundTransparency = 0.25
+	row.BorderSizePixel = 0
+	row.Font = Enum.Font.GothamBold
+	row.TextSize = 12
+	row.TextColor3 = if isHeadshot then Color3.fromRGB(255, 110, 110) else Color3.fromRGB(235, 240, 248)
+	local hsTag = if isHeadshot then " [HS]" else ""
+	row.Text = string.format("  %s  [%s%s]  %s  ", killerName, string.upper(weaponId), hsTag, victimName)
+	row.Parent = killFeedContainer
+	makeCorner(row, 4)
+
+	task.delay(5, function()
+		if row.Parent then
+			row:Destroy()
+		end
+	end)
+end
+
+local function onStateSync(payload: any)
+	if typeof(payload) ~= "table" then
+		return
+	end
+
+	if typeof(payload.Credits) == "number" then
+		currentCredits = payload.Credits
+		buyCreditsLabel.Text = string.format("CREDITS: $%d", currentCredits)
+	end
+	if typeof(payload.Armor) == "number" then
+		currentArmor = payload.Armor
+		armorLabel.Text = string.format("SHIELD %d", currentArmor)
+	end
+	if typeof(payload.Loadout) == "table" then
+		local parsed: { [number]: string } = {}
+		for slot = 1, 3 do
+			local weaponId = payload.Loadout[tostring(slot)] or payload.Loadout[slot]
+			if typeof(weaponId) == "string" then
+				parsed[slot] = weaponId
+			end
+		end
+		currentLoadout = parsed
+	end
+	if typeof(payload.EquippedSlot) == "number" then
+		currentEquippedSlot = payload.EquippedSlot
+	end
+	refreshSlotStrip()
+	refreshBuyMenuButtons()
+end
+
+local function onRoundStateChanged(phase: string, timeLeft: number, meta: any)
+	if typeof(meta) == "table" then
+		if typeof(meta.Attackers) == "number" then
+			atkScoreLabel.Text = tostring(meta.Attackers)
+		end
+		if typeof(meta.Defenders) == "number" then
+			defScoreLabel.Text = tostring(meta.Defenders)
+		end
+		if typeof(meta.Banner) == "string" and meta.Banner ~= "" then
+			phaseBannerLabel.Text = meta.Banner
+		end
+	end
+
+	if phase == "Waiting" then
+		timerLabel.Text = "WARMUP"
+	else
+		local mins = math.floor(timeLeft / 60)
+		local secs = timeLeft % 60
+		timerLabel.Text = string.format("%d:%02d", mins, secs)
+	end
+
+	canOpenBuyMenu = (phase == "Waiting" or phase == "BuyPhase")
+	if not canOpenBuyMenu and buyMenuOpen then
+		setBuyMenuVisible(false)
+	end
+end
+
+local function onHitConfirmed(isHeadshot: boolean)
+	hitMarkerAlpha = 1.0
+	local color = if isHeadshot then Color3.fromRGB(255, 65, 65) else Color3.new(1, 1, 1)
+	for _, line in ipairs(hitMarkerLines) do
+		line.BackgroundColor3 = color
+	end
+end
+
+local function onRenderStepped(dt: number)
+	local camera = workspace.CurrentCamera
+	if camera then
+		local spreadDeg = WeaponController.GetCurrentSpreadDegrees()
+		local gapPx = SpreadMath.SpreadToCrosshairPixels(spreadDeg, camera.FieldOfView, camera.ViewportSize.Y)
+
+		crosshairTop.Position = UDim2.new(0.5, 0, 0.5, -(gapPx + 4))
+		crosshairBottom.Position = UDim2.new(0.5, 0, 0.5, gapPx + 4)
+		crosshairLeft.Position = UDim2.new(0.5, -(gapPx + 4), 0.5, 0)
+		crosshairRight.Position = UDim2.new(0.5, gapPx + 4, 0.5, 0)
+	end
+
+	local stats = WeaponController.GetEquippedStats()
+	local mag, reserve, reloading = WeaponController.GetAmmoState()
+	if stats then
+		weaponNameLabel.Text = string.upper(stats.DisplayName)
+		if stats.Category == "Melee" then
+			ammoLabel.Text = "MELEE"
+			ammoLabel.TextColor3 = Color3.fromRGB(200, 210, 225)
+		elseif reloading then
+			ammoLabel.Text = "RELOADING..."
+			ammoLabel.TextColor3 = Color3.fromRGB(255, 205, 95)
+		else
+			ammoLabel.Text = string.format("%d / %d", mag, reserve)
+			if mag <= math.ceil(stats.MagSize * 0.25) then
+				ammoLabel.TextColor3 = Color3.fromRGB(255, 95, 95)
+			else
+				ammoLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+			end
+		end
+	end
+
+	if hitMarkerAlpha > 0 then
+		hitMarkerAlpha = math.max(0, hitMarkerAlpha - dt * 5.5)
+		local transparency = 1 - hitMarkerAlpha
+		for _, line in ipairs(hitMarkerLines) do
+			line.BackgroundTransparency = transparency
+		end
+	end
+end
+
+function HUDController.Init()
+	buildInterface()
+
+	Remotes.StateSync.OnClientEvent:Connect(onStateSync)
+	Remotes.RoundStateChanged.OnClientEvent:Connect(onRoundStateChanged)
+	Remotes.HitConfirmed.OnClientEvent:Connect(onHitConfirmed)
+	Remotes.KillFeed.OnClientEvent:Connect(addKillFeedEntry)
+
+	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+		if gameProcessed then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.B then
+			if buyMenuOpen then
+				setBuyMenuVisible(false)
+			elseif canOpenBuyMenu then
+				setBuyMenuVisible(true)
+			else
+				phaseBannerLabel.Text = "BUY PHASE CLOSED - WAIT FOR NEXT ROUND"
+			end
+		end
+	end)
+
+	localPlayer.CharacterAdded:Connect(bindCharacterVitals)
+	if localPlayer.Character then
+		bindCharacterVitals(localPlayer.Character)
+	end
+
+	RunService.RenderStepped:Connect(onRenderStepped)
+end
+
+return HUDController
+==> FPS-Test/StarterPlayerScripts/Controllers/MovementController.luau <==
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+
+local MovementController = {}
+
+local localPlayer = Players.LocalPlayer
+local currentCharacter: Model? = nil
+local currentHumanoid: Humanoid? = nil
+local currentRootPart: BasePart? = nil
+
+local baseHipHeight = 2.0
+local weaponSpeedMult = 1.0
+local isWalking = false
+local isCrouching = false
+local crouchCameraOffset = 0.0
+local horizontalSpeed = 0.0
+local isGrounded = true
+
+local connections: { RBXScriptConnection } = {}
+
+function MovementController.SetWeaponSpeedMultiplier(mult: number)
+	weaponSpeedMult = math.clamp(mult, 0.3, 1.5)
+end
+
+function MovementController.GetHorizontalSpeed(): number
+	return horizontalSpeed
+end
+
+function MovementController.IsGrounded(): boolean
+	return isGrounded
+end
+
+function MovementController.IsCrouching(): boolean
+	return isCrouching
+end
+
+function MovementController.IsWalking(): boolean
+	return isWalking
+end
+
+function MovementController.GetCrouchCameraOffset(): number
+	return crouchCameraOffset
+end
+
+local function bindCharacter(character: Model)
+	currentCharacter = character
+	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+	local rootPart = character:WaitForChild("HumanoidRootPart") :: BasePart
+
+	currentHumanoid = humanoid
+	currentRootPart = rootPart
+	baseHipHeight = humanoid.HipHeight
+	humanoid.JumpPower = GameConfig.JumpPower
+	humanoid.UseJumpPower = true
+	crouchCameraOffset = 0.0
+end
+
+local function onInputBegan(input: InputObject, gameProcessed: boolean)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.LeftShift then
+		isWalking = true
+	elseif input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.C then
+		isCrouching = true
+	end
+end
+
+local function onInputEnded(input: InputObject)
+	if input.KeyCode == Enum.KeyCode.LeftShift then
+		isWalking = false
+	elseif input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.C then
+		isCrouching = false
+	end
+end
+
+local function onRenderStepped(dt: number)
+	local humanoid = currentHumanoid
+	local rootPart = currentRootPart
+	if not humanoid or not rootPart or humanoid.Health <= 0 then
+		horizontalSpeed = 0
+		isGrounded = true
+		return
+	end
+
+	local vel = rootPart.AssemblyLinearVelocity
+	horizontalSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+	isGrounded = humanoid.FloorMaterial ~= Enum.Material.Air
+
+	local stanceMult = 1.0
+	local targetHipHeight = baseHipHeight
+	local targetCamOffset = 0.0
+
+	if isCrouching then
+		stanceMult = GameConfig.CrouchSpeedMultiplier
+		targetHipHeight = math.max(0.25, baseHipHeight + GameConfig.CrouchHipHeightOffset)
+		targetCamOffset = GameConfig.CrouchHipHeightOffset
+	elseif isWalking then
+		stanceMult = GameConfig.ShiftWalkMultiplier
+	end
+
+	local lerpAlpha = math.clamp(dt * 14, 0, 1)
+	humanoid.HipHeight = humanoid.HipHeight + (targetHipHeight - humanoid.HipHeight) * lerpAlpha
+	crouchCameraOffset = crouchCameraOffset + (targetCamOffset - crouchCameraOffset) * lerpAlpha
+	humanoid.CameraOffset = Vector3.new(0, crouchCameraOffset, 0)
+	humanoid.WalkSpeed = GameConfig.BaseWalkSpeed * weaponSpeedMult * stanceMult
+end
+
+function MovementController.Init()
+	table.insert(connections, UserInputService.InputBegan:Connect(onInputBegan))
+	table.insert(connections, UserInputService.InputEnded:Connect(onInputEnded))
+	table.insert(connections, RunService.RenderStepped:Connect(onRenderStepped))
+	table.insert(connections, localPlayer.CharacterAdded:Connect(bindCharacter))
+
+	if localPlayer.Character then
+		bindCharacter(localPlayer.Character)
+	end
+end
+
+return MovementController
+==> FPS-Test/StarterPlayerScripts/Controllers/ViewmodelController.luau <==
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+local MovementController = require(script.Parent.MovementController)
+local CameraController = require(script.Parent.CameraController)
+
+type WeaponStats = WeaponConfig.WeaponStats
+
+local ViewmodelController = {}
+
+local localPlayer = Players.LocalPlayer
+
+local viewmodel: Model? = nil
+local rootPart: BasePart? = nil
+local muzzlePart: BasePart? = nil
+local muzzleFlashLight: PointLight? = nil
+local currentBuiltWeaponId: string? = nil
+
+-- Animation states
+local swayOffset = Vector2.zero
+local bobTimer = 0.0
+local adsAlpha = 0.0
+local kickBack = 0.0
+local kickPitch = 0.0
+local equipAlpha = 0.0
+local reloadAlpha = 0.0
+local flashTimer = 0.0
+local isReloadingState = false
+
+local connections: { RBXScriptConnection } = {}
+
+local function createPart(
+	parent: Instance,
+	name: string,
+	size: Vector3,
+	color: Color3,
+	material: EnumItem,
+	offsetCFrame: CFrame
+): BasePart
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Color = color
+	part.Material = material :: Enum.Material
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part:SetAttribute("LocalOffset", offsetCFrame)
+	part.Parent = parent
+	return part
+end
+
+local function destroyViewmodel()
+	if viewmodel then
+		viewmodel:Destroy()
+		viewmodel = nil
+	end
+	rootPart = nil
+	muzzlePart = nil
+	muzzleFlashLight = nil
+	currentBuiltWeaponId = nil
+end
+
+local function buildWeaponParts(model: Model, weaponId: string)
+	local sleeveColor = Color3.fromRGB(32, 36, 44)
+	local gloveColor = Color3.fromRGB(22, 24, 28)
+	local gunDark = Color3.fromRGB(34, 37, 42)
+	local gunAccent = Color3.fromRGB(70, 76, 86)
+
+	if weaponId == "TacticalKnife" then
+		-- Right hand + tactical karambit/bayonet blade
+		createPart(model, "RightArm", Vector3.new(0.24, 0.24, 1.05), sleeveColor, Enum.Material.SmoothPlastic, CFrame.new(0.42, -0.36, -0.45) * CFrame.Angles(math.rad(10), math.rad(-8), 0))
+		createPart(model, "RightHand", Vector3.new(0.22, 0.22, 0.26), gloveColor, Enum.Material.SmoothPlastic, CFrame.new(0.36, -0.28, -0.98))
+		createPart(model, "KnifeHandle", Vector3.new(0.08, 0.12, 0.34), Color3.fromRGB(25, 25, 28), Enum.Material.Metal, CFrame.new(0.34, -0.22, -1.06) * CFrame.Angles(math.rad(25), 0, 0))
+		local blade = createPart(model, "KnifeBlade", Vector3.new(0.03, 0.11, 0.62), Color3.fromRGB(195, 205, 220), Enum.Material.Metal, CFrame.new(0.34, -0.06, -1.42) * CFrame.Angles(math.rad(25), 0, 0))
+		muzzlePart = blade
+		return
+	end
+
+	if weaponId == "Ghost" or weaponId == "Sheriff" then
+		local isGhost = weaponId == "Ghost"
+		local bodyColor = if isGhost then Color3.fromRGB(42, 46, 54) else Color3.fromRGB(155, 162, 172)
+
+		-- Two-handed pistol grip
+		createPart(model, "RightArm", Vector3.new(0.23, 0.23, 1.0), sleeveColor, Enum.Material.SmoothPlastic, CFrame.new(0.34, -0.42, -0.42) * CFrame.Angles(math.rad(12), math.rad(-10), 0))
+		createPart(model, "LeftArm", Vector3.new(0.22, 0.22, 1.05), sleeveColor, Enum.Material.SmoothPlastic, CFrame.new(-0.24, -0.44, -0.46) * CFrame.Angles(math.rad(14), math.rad(18), 0))
+		createPart(model, "Grip", Vector3.new(0.11, 0.30, 0.15), gloveColor, Enum.Material.SmoothPlastic, CFrame.new(0.06, -0.34, -0.96) * CFrame.Angles(math.rad(-16), 0, 0))
+		createPart(model, "Slide", Vector3.new(0.13, 0.15, 0.68), bodyColor, Enum.Material.Metal, CFrame.new(0.06, -0.18, -1.12))
+
+		if isGhost then
+			-- Long suppressor
+			createPart(model, "Suppressor", Vector3.new(0.10, 0.10, 0.52), Color3.fromRGB(28, 30, 34), Enum.Material.Metal, CFrame.new(0.06, -0.17, -1.68))
+			muzzlePart = createPart(model, "Muzzle", Vector3.new(0.06, 0.06, 0.06), Color3.fromRGB(255, 200, 100), Enum.Material.Neon, CFrame.new(0.06, -0.17, -1.96))
+		else
+			-- Revolver cylinder + heavy barrel
+			createPart(model, "Cylinder", Vector3.new(0.17, 0.17, 0.22), gunDark, Enum.Material.Metal, CFrame.new(0.06, -0.20, -1.06))
+			muzzlePart = createPart(model, "Muzzle", Vector3.new(0.06, 0.06, 0.06), Color3.fromRGB(255, 200, 100), Enum.Material.Neon, CFrame.new(0.06, -0.17, -1.48))
+		end
+	else
+		-- Rifle silhouette (Vandal / Phantom)
+		local isPhantom = weaponId == "Phantom"
+		local receiverColor = if isPhantom then Color3.fromRGB(36, 40, 48) else Color3.fromRGB(54, 46, 42)
+		local furnitureColor = if isPhantom then Color3.fromRGB(26, 28, 34) else Color3.fromRGB(115, 74, 48)
+
+		createPart(model, "RightArm", Vector3.new(0.24, 0.24, 0.95), sleeveColor, Enum.Material.SmoothPlastic, CFrame.new(0.36, -0.44, -0.35) * CFrame.Angles(math.rad(14), math.rad(-12), 0))
+		createPart(model, "LeftArm", Vector3.new(0.23, 0.23, 1.15), sleeveColor, Enum.Material.SmoothPlastic, CFrame.new(-0.26, -0.40, -0.68) * CFrame.Angles(math.rad(10), math.rad(22), 0))
+
+		createPart(model, "Stock", Vector3.new(0.13, 0.22, 0.55), furnitureColor, Enum.Material.SmoothPlastic, CFrame.new(0.0, -0.24, -0.65))
+		createPart(model, "Receiver", Vector3.new(0.15, 0.20, 0.78), receiverColor, Enum.Material.Metal, CFrame.new(0.0, -0.20, -1.18))
+		createPart(model, "Magazine", Vector3.new(0.11, 0.42, 0.18), gunDark, Enum.Material.Metal, CFrame.new(0.0, -0.44, -1.22) * CFrame.Angles(math.rad(14), 0, 0))
+		createPart(model, "Handguard", Vector3.new(0.14, 0.17, 0.65), furnitureColor, Enum.Material.SmoothPlastic, CFrame.new(0.0, -0.19, -1.82))
+
+		-- Holo sight frame on top rail
+		createPart(model, "OpticBase", Vector3.new(0.13, 0.05, 0.24), gunAccent, Enum.Material.Metal, CFrame.new(0.0, -0.08, -1.14))
+		createPart(model, "OpticHood", Vector3.new(0.13, 0.09, 0.18), gunDark, Enum.Material.Metal, CFrame.new(0.0, -0.02, -1.14))
+
+		if isPhantom then
+			createPart(model, "Barrel", Vector3.new(0.09, 0.09, 0.55), Color3.fromRGB(24, 26, 30), Enum.Material.Metal, CFrame.new(0.0, -0.18, -2.38))
+			muzzlePart = createPart(model, "Muzzle", Vector3.new(0.07, 0.07, 0.07), Color3.fromRGB(255, 210, 120), Enum.Material.Neon, CFrame.new(0.0, -0.18, -2.68))
+		else
+			createPart(model, "Barrel", Vector3.new(0.06, 0.06, 0.48), gunDark, Enum.Material.Metal, CFrame.new(0.0, -0.18, -2.34))
+			muzzlePart = createPart(model, "Muzzle", Vector3.new(0.07, 0.07, 0.07), Color3.fromRGB(255, 210, 120), Enum.Material.Neon, CFrame.new(0.0, -0.18, -2.60))
+		end
+	end
+
+	if muzzlePart then
+		muzzlePart.Transparency = 1
+		local light = Instance.new("PointLight")
+		light.Color = Color3.fromRGB(255, 195, 95)
+		light.Range = 9
+		light.Brightness = 0
+		light.Enabled = false
+		light.Parent = muzzlePart
+		muzzleFlashLight = light
+	end
+end
+
+function ViewmodelController.SetWeapon(weaponId: string?)
+	if not weaponId then
+		destroyViewmodel()
+		return
+	end
+	if currentBuiltWeaponId == weaponId and viewmodel and viewmodel.Parent then
+		return
+	end
+
+	destroyViewmodel()
+
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local model = Instance.new("Model")
+	model.Name = "FirstPersonViewmodel"
+
+	local root = createPart(model, "Root", Vector3.new(0.1, 0.1, 0.1), Color3.new(1, 1, 1), Enum.Material.SmoothPlastic, CFrame.identity)
+	root.Transparency = 1
+	model.PrimaryPart = root
+
+	viewmodel = model
+	rootPart = root
+	currentBuiltWeaponId = weaponId
+
+	buildWeaponParts(model, weaponId)
+	model.Parent = camera
+
+	-- Trigger equip pull-out animation
+	equipAlpha = 1.0
+end
+
+function ViewmodelController.SetReloading(reloading: boolean)
+	isReloadingState = reloading
+end
+
+function ViewmodelController.PlayShotKick(stats: WeaponStats)
+	if stats.Category == "Melee" then
+		kickBack = -0.35
+		kickPitch = math.rad(-22)
+		return
+	end
+
+	kickBack = math.clamp(kickBack + 0.14, 0, 0.28)
+	kickPitch = math.clamp(kickPitch + math.rad(4.2), 0, math.rad(14))
+	flashTimer = 0.045
+end
+
+function ViewmodelController.GetMuzzleWorldPosition(): Vector3?
+	if muzzlePart and muzzlePart.Parent then
+		return muzzlePart.Position
+	end
+	return nil
+end
+
+local function onRenderStep(dt: number)
+	local camera = workspace.CurrentCamera
+	local model = viewmodel
+	local root = rootPart
+
+	if not camera or not model or not root then
+		return
+	end
+
+	local character = localPlayer.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if not character or not humanoid or humanoid.Health <= 0 then
+		destroyViewmodel()
+		return
+	end
+
+	if model.Parent ~= camera then
+		model.Parent = camera
+	end
+
+	-- Mouse sway
+	local mouseDelta = UserInputService:GetMouseDelta()
+	local targetSway = Vector2.new(
+		math.clamp(-mouseDelta.X * 0.0022, -0.06, 0.06),
+		math.clamp(mouseDelta.Y * 0.0022, -0.06, 0.06)
+	)
+	swayOffset = swayOffset:Lerp(targetSway, math.clamp(dt * 12, 0, 1))
+
+	-- Walk / run bobbing
+	local speed = MovementController.GetHorizontalSpeed()
+	local isGrounded = MovementController.IsGrounded()
+	local bobOffset = Vector3.zero
+	if isGrounded and speed > 1.0 then
+		bobTimer += dt * (6.5 + speed * 0.42)
+		local bobScale = math.clamp(speed / 16, 0, 1.2) * (1 - adsAlpha * 0.72)
+		bobOffset = Vector3.new(
+			math.cos(bobTimer * 0.5) * 0.022 * bobScale,
+			math.abs(math.sin(bobTimer)) * -0.024 * bobScale,
+			0
+		)
+	else
+		bobTimer = 0
+	end
+
+	-- ADS alignment (centers rifle sights)
+	local targetADS = if CameraController.IsADS() then 1.0 else 0.0
+	adsAlpha += (targetADS - adsAlpha) * math.clamp(dt * 14, 0, 1)
+
+	-- Equip and reload animations
+	equipAlpha = math.max(0, equipAlpha - dt * 2.8)
+	local targetReload = if isReloadingState then 1.0 else 0.0
+	reloadAlpha += (targetReload - reloadAlpha) * math.clamp(dt * 10, 0, 1)
+
+	-- Recoil kick recovery
+	kickBack += (0 - kickBack) * math.clamp(dt * 18, 0, 1)
+	kickPitch += (0 - kickPitch) * math.clamp(dt * 18, 0, 1)
+
+	-- Muzzle flash decay
+	if muzzlePart and muzzleFlashLight then
+		if flashTimer > 0 then
+			flashTimer -= dt
+			muzzlePart.Transparency = 0.15
+			muzzleFlashLight.Enabled = true
+			muzzleFlashLight.Brightness = 2.5
+		else
+			muzzlePart.Transparency = 1
+			muzzleFlashLight.Enabled = false
+			muzzleFlashLight.Brightness = 0
+		end
+	end
+
+	-- Base hipfire offset vs ADS centered offset
+	local hipOffset = Vector3.new(0.24, -0.04, 0.05)
+	local adsOffset = Vector3.new(0.0, 0.11, 0.16)
+	local stancePos = hipOffset:Lerp(adsOffset, adsAlpha)
+
+	local equipDrop = equipAlpha * -0.45
+	local reloadDrop = reloadAlpha * -0.22
+	local finalPos = stancePos + bobOffset + Vector3.new(swayOffset.X, swayOffset.Y + equipDrop + reloadDrop, kickBack)
+
+	local finalRot = CFrame.Angles(
+		kickPitch + swayOffset.Y * 1.4 - equipAlpha * 0.65 - reloadAlpha * 0.35,
+		swayOffset.X * 1.6,
+		reloadAlpha * 0.55 - swayOffset.X * 1.2
+	)
+
+	local rootWorldCF = camera.CFrame * CFrame.new(finalPos) * finalRot
+	root.CFrame = rootWorldCF
+
+	for _, child in ipairs(model:GetChildren()) do
+		if child:IsA("BasePart") and child ~= root then
+			local localOffset = child:GetAttribute("LocalOffset")
+			if typeof(localOffset) == "CFrame" then
+				child.CFrame = rootWorldCF * localOffset
+			end
+		end
+	end
+end
+
+function ViewmodelController.Init()
+	table.insert(connections, localPlayer.CharacterRemoving:Connect(destroyViewmodel))
+	RunService:BindToRenderStep("TacticalViewmodel", Enum.RenderPriority.Camera.Value + 2, onRenderStep)
+end
+
+return ViewmodelController
+==> FPS-Test/StarterPlayerScripts/Controllers/WeaponController.luau <==
+--!strict
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local WeaponConfig = require(ReplicatedStorage.Shared.WeaponConfig)
+local SpreadMath = require(ReplicatedStorage.Shared.SpreadMath)
+local MovementController = require(script.Parent.MovementController)
+local CameraController = require(script.Parent.CameraController)
+local ViewmodelController = require(script.Parent.ViewmodelController)
+
+type WeaponStats = WeaponConfig.WeaponStats
+type ShotCallback = (stats: WeaponStats, recoilIndex: number, spreadDeg: number) -> ()
+
+local WeaponController = {}
+
+local localPlayer = Players.LocalPlayer
+local rng = Random.new()
+
+-- Local synced state from server
+local loadout: { [number]: string } = {}
+local equippedSlot = 2
+local previousSlot = 3
+local activeWeaponId: string? = nil
+local currentMag = 0
+local currentReserve = 0
+local isReloading = false
+local equipReadyTime = 0
+local combatAllowed = true
+
+-- Firing and recoil state
+local isTriggerHeld = false
+local triggerJustPressed = false
+local lastShotTime = 0
+local recoilShotIndex = 0
+local currentSpreadDegrees = 0
+
+local shotListeners: { ShotCallback } = {}
+local connections: { RBXScriptConnection } = {}
+
+local SLOT_KEYS: { [Enum.KeyCode]: number } = {
+	[Enum.KeyCode.One] = 1,
+	[Enum.KeyCode.Two] = 2,
+	[Enum.KeyCode.Three] = 3,
+}
+
+function WeaponController.OnShotFired(callback: ShotCallback)
+	table.insert(shotListeners, callback)
+end
+
+function WeaponController.GetEquippedStats(): WeaponStats?
+	if not activeWeaponId then
+		return nil
+	end
+	return WeaponConfig.Get(activeWeaponId)
+end
+
+function WeaponController.GetCurrentSpreadDegrees(): number
+	return currentSpreadDegrees
+end
+
+function WeaponController.GetAmmoState(): (number, number, boolean)
+	return currentMag, currentReserve, isReloading
+end
+
+function WeaponController.GetRecoilIndex(): number
+	return recoilShotIndex
+end
+
+local function spawnTracerVisual(origin: Vector3, endPos: Vector3, isHeadshot: boolean)
+	local distance = (endPos - origin).Magnitude
+	if distance < 0.5 then
+		return
+	end
+
+	local tracer = Instance.new("Part")
+	tracer.Name = "BulletTracer"
+	tracer.Anchored = true
+	tracer.CanCollide = false
+	tracer.CanQuery = false
+	tracer.CanTouch = false
+	tracer.Material = Enum.Material.Neon
+	tracer.Color = if isHeadshot then Color3.fromRGB(255, 75, 75) else Color3.fromRGB(255, 230, 140)
+	tracer.Transparency = 0.25
+	tracer.Size = Vector3.new(0.05, 0.05, math.min(distance, 28))
+	tracer.CFrame = CFrame.lookAt(origin:Lerp(endPos, 0.5), endPos)
+	tracer.Parent = workspace
+	Debris:AddItem(tracer, 0.065)
+
+	local impact = Instance.new("Part")
+	impact.Name = "BulletImpact"
+	impact.Anchored = true
+	impact.CanCollide = false
+	impact.CanQuery = false
+	impact.CanTouch = false
+	impact.Material = Enum.Material.Neon
+	impact.Color = if isHeadshot then Color3.fromRGB(255, 60, 60) else Color3.fromRGB(255, 190, 90)
+	impact.Size = Vector3.new(0.16, 0.16, 0.16)
+	impact.CFrame = CFrame.new(endPos)
+	impact.Parent = workspace
+	Debris:AddItem(impact, 0.22)
+end
+
+local function raycastPreviewPierceAccessories(
+	origin: Vector3,
+	unitDir: Vector3,
+	maxDistance: number,
+	localCharacter: Model
+): RaycastResult?
+	local filterList: { Instance } = { localCharacter }
+	local droppedFolder = workspace:FindFirstChild("DroppedWeapons")
+	if droppedFolder then
+		table.insert(filterList, droppedFolder)
+	end
+
+	local currentOrigin = origin
+	local remainingDist = maxDistance
+
+	for _ = 1, 6 do
+		local rayParams = RaycastParams.new()
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+		rayParams.FilterDescendantsInstances = filterList
+		rayParams.IgnoreWater = true
+
+		local result = workspace:Raycast(currentOrigin, unitDir * remainingDist, rayParams)
+		if not result or not result.Instance then
+			return nil
+		end
+
+		local accessory = result.Instance:FindFirstAncestorOfClass("Accessory")
+		if accessory then
+			table.insert(filterList, accessory)
+			local traveled = (result.Position - currentOrigin).Magnitude + 0.01
+			remainingDist -= traveled
+			if remainingDist <= 0.1 then
+				return nil
+			end
+			currentOrigin = result.Position + unitDir * 0.01
+			continue
+		end
+
+		return result
+	end
+
+	return nil
+end
+
+local function isPlayerAlive(): boolean
+	local character = localPlayer.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	return character ~= nil and humanoid ~= nil and humanoid.Health > 0
+end
+
+local function computeEffectiveSpread(stats: WeaponStats): number
+	local speed = MovementController.GetHorizontalSpeed()
+	local grounded = MovementController.IsGrounded()
+	local crouching = MovementController.IsCrouching()
+	local spread = SpreadMath.CalculateSpreadDegrees(stats, speed, grounded, crouching, recoilShotIndex)
+
+	if CameraController.IsADS() and stats.Category == "Rifle" then
+		spread *= 0.8
+	end
+	return spread
+end
+
+local function requestSwitchSlot(targetSlot: number)
+	if targetSlot == equippedSlot or not loadout[targetSlot] then
+		return
+	end
+	if not isPlayerAlive() then
+		return
+	end
+	previousSlot = equippedSlot
+	recoilShotIndex = 0
+	CameraController.ResetRecoil()
+	Remotes.SwitchSlot:FireServer(targetSlot)
+end
+
+local function requestReload()
+	local stats = WeaponController.GetEquippedStats()
+	if not stats or stats.Category == "Melee" or isReloading then
+		return
+	end
+	if currentMag >= stats.MagSize or currentReserve <= 0 then
+		return
+	end
+	if not isPlayerAlive() then
+		return
+	end
+	Remotes.ReloadWeapon:FireServer()
+end
+
+local function requestDropWeapon()
+	local stats = WeaponController.GetEquippedStats()
+	if not stats or stats.Category == "Melee" or not isPlayerAlive() then
+		return
+	end
+	recoilShotIndex = 0
+	CameraController.ResetRecoil()
+	Remotes.DropWeapon:FireServer()
+end
+
+local function tryFireShot()
+	local stats = WeaponController.GetEquippedStats()
+	if not stats or not isPlayerAlive() or not combatAllowed then
+		return
+	end
+	if isReloading or os.clock() < equipReadyTime then
+		return
+	end
+
+	local now = os.clock()
+	local shotInterval = 60 / stats.FireRate
+	if (now - lastShotTime) < shotInterval then
+		return
+	end
+
+	if stats.Category ~= "Melee" and currentMag <= 0 then
+		triggerJustPressed = false
+		requestReload()
+		return
+	end
+
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	if (now - lastShotTime) > stats.RecoilResetTime then
+		recoilShotIndex = 1
+	else
+		recoilShotIndex += 1
+	end
+
+	lastShotTime = now
+	triggerJustPressed = false
+
+	if stats.Category ~= "Melee" then
+		currentMag = math.max(0, currentMag - 1)
+	end
+
+	local spreadDeg = computeEffectiveSpread(stats)
+	currentSpreadDegrees = spreadDeg
+
+	local camCF = camera.CFrame
+	local shotDir = SpreadMath.ApplySpreadToDirection(camCF.LookVector, spreadDeg, rng)
+
+	Remotes.FireWeapon:FireServer(camCF.Position, shotDir)
+
+	CameraController.ApplyRecoilKick(stats, recoilShotIndex)
+	ViewmodelController.PlayShotKick(stats)
+
+	local character = localPlayer.Character
+	if character and stats.Category ~= "Melee" then
+		local preview = raycastPreviewPierceAccessories(camCF.Position, shotDir, stats.Range, character)
+		local endPos = if preview then preview.Position else (camCF.Position + shotDir * stats.Range)
+		local isHead = preview ~= nil
+			and preview.Instance ~= nil
+			and string.lower(preview.Instance.Name) == "head"
+		local muzzleOrigin = ViewmodelController.GetMuzzleWorldPosition()
+			or (camCF.Position + camCF.RightVector * 0.25 - camCF.UpVector * 0.2)
+		spawnTracerVisual(muzzleOrigin, endPos, isHead)
+	end
+
+	for _, listener in ipairs(shotListeners) do
+		listener(stats, recoilShotIndex, spreadDeg)
+	end
+end
+
+local function onStateSync(payload: any)
+	if typeof(payload) ~= "table" then
+		return
+	end
+
+	if typeof(payload.Loadout) == "table" then
+		local parsed: { [number]: string } = {}
+		for slot = 1, 3 do
+			local weaponId = payload.Loadout[tostring(slot)] or payload.Loadout[slot]
+			if typeof(weaponId) == "string" then
+				parsed[slot] = weaponId
+			end
+		end
+		loadout = parsed
+	end
+	if typeof(payload.EquippedSlot) == "number" then
+		if payload.EquippedSlot ~= equippedSlot then
+			previousSlot = equippedSlot
+			equippedSlot = payload.EquippedSlot
+		end
+	end
+	if typeof(payload.WeaponId) == "string" then
+		activeWeaponId = payload.WeaponId
+		ViewmodelController.SetWeapon(payload.WeaponId)
+		local stats = WeaponConfig.Get(payload.WeaponId)
+		if stats then
+			MovementController.SetWeaponSpeedMultiplier(stats.MoveSpeedMult)
+			CameraController.SetCanADS(stats.Category == "Rifle")
+		end
+	end
+	if typeof(payload.Mag) == "number" then
+		currentMag = payload.Mag
+	end
+	if typeof(payload.Reserve) == "number" then
+		currentReserve = payload.Reserve
+	end
+	if typeof(payload.IsReloading) == "boolean" then
+		isReloading = payload.IsReloading
+		ViewmodelController.SetReloading(payload.IsReloading)
+	end
+	if typeof(payload.EquipRemaining) == "number" then
+		equipReadyTime = os.clock() + payload.EquipRemaining
+	end
+end
+
+local function onRoundStateChanged(phase: string)
+	combatAllowed = (phase == "Waiting" or phase == "Combat")
+	if not combatAllowed then
+		isTriggerHeld = false
+		triggerJustPressed = false
+	end
+end
+
+local function onReplicateShot(shooter: Player, origin: Vector3, endPos: Vector3, isHeadshot: boolean)
+	if shooter == localPlayer then
+		return
+	end
+	spawnTracerVisual(origin, endPos, isHeadshot)
+end
+
+local function onInputBegan(input: InputObject, gameProcessed: boolean)
+	if gameProcessed then
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if combatAllowed then
+			isTriggerHeld = true
+			triggerJustPressed = true
+		end
+		return
+	end
+
+	local mappedSlot = SLOT_KEYS[input.KeyCode]
+	if mappedSlot then
+		requestSwitchSlot(mappedSlot)
+		return
+	end
+
+	if input.KeyCode == Enum.KeyCode.Q then
+		requestSwitchSlot(previousSlot)
+	elseif input.KeyCode == Enum.KeyCode.R then
+		requestReload()
+	elseif input.KeyCode == Enum.KeyCode.G then
+		requestDropWeapon()
+	end
+end
+
+local function onInputEnded(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		isTriggerHeld = false
+		triggerJustPressed = false
+	end
+end
+
+local function onRenderStepped()
+	local stats = WeaponController.GetEquippedStats()
+	if not stats then
+		currentSpreadDegrees = 0
+		return
+	end
+
+	if activeWeaponId and isPlayerAlive() then
+		ViewmodelController.SetWeapon(activeWeaponId)
+	end
+
+	if (os.clock() - lastShotTime) > stats.RecoilResetTime then
+		recoilShotIndex = 0
+	end
+
+	currentSpreadDegrees = computeEffectiveSpread(stats)
+
+	if stats.Automatic then
+		if isTriggerHeld then
+			tryFireShot()
+		end
+	else
+		if triggerJustPressed then
+			tryFireShot()
+		end
+	end
+end
+
+function WeaponController.Init()
+	table.insert(connections, Remotes.StateSync.OnClientEvent:Connect(onStateSync))
+	table.insert(connections, Remotes.RoundStateChanged.OnClientEvent:Connect(onRoundStateChanged))
+	table.insert(connections, Remotes.ReplicateShot.OnClientEvent:Connect(onReplicateShot))
+	table.insert(connections, UserInputService.InputBegan:Connect(onInputBegan))
+	table.insert(connections, UserInputService.InputEnded:Connect(onInputEnded))
+	table.insert(connections, RunService.RenderStepped:Connect(onRenderStepped))
+end
+
+return WeaponController
